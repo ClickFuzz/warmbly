@@ -4,7 +4,7 @@ name: CI
 # so the merge_group run is the gate and nothing reruns it after the merge.
 on:
   pull_request:
-    branches: [main]
+    branches: [main, clickfuzz]
   merge_group:
     types: [checks_requested]
 

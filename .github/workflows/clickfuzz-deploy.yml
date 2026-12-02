@@ -1,0 +1,190 @@
+name: Deploy to Production (ClickFuzz VPS)
+
+# Triggers after "Build and Push" completes on the clickfuzz branch, or manually.
+# The deploy job is gated by the "production" GitHub environment, which requires
+# a human approval before any SSH command reaches the VPS.
+on:
+  workflow_run:
+    workflows: ["Build and Push"]
+    branches: [clickfuzz]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full commit SHA to deploy (leave blank to redeploy latest clickfuzz build)"
+        required: false
+
+# Never run two deployments in parallel. A second deploy waits; it is never cancelled
+# mid-flight because that would leave the VPS in a partially-updated state.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/warmbly
+
+jobs:
+  # ── 1. Pre-flight ────────────────────────────────────────────────────────────
+  # Runs without environment approval so the reviewer can see the full diff
+  # before they hit the Approve button.
+  preflight:
+    name: Pre-deployment checks
+    runs-on: ubuntu-latest
+    # Skip if triggered by a failed build.
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve deploy SHA
+        id: resolve
+        run: |
+          if [ -n "${{ inputs.sha }}" ]; then
+            SHA="${{ inputs.sha }}"
+          else
+            SHA="${{ github.event.workflow_run.head_sha }}"
+          fi
+          if [ -z "$SHA" ]; then
+            # Fallback: HEAD of clickfuzz
+            SHA=$(git rev-parse origin/clickfuzz)
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Deploying SHA: $SHA"
+
+      # Count migration files added since the previous deploy tag so the
+      # reviewer knows whether this release requires a schema change.
+      - name: Detect new migrations
+        id: migrations
+        run: |
+          PREV=$(git tag --list 'deployed/*' --sort=-version:refname | head -1)
+          if [ -n "$PREV" ]; then
+            COUNT=$(git diff --name-only "$PREV" "${{ steps.resolve.outputs.sha }}" \
+              -- internal/infrastructure/db/ | wc -l | tr -d ' ')
+          else
+            COUNT="unknown (no previous deploy tag)"
+          fi
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+
+      - name: Verify images exist in GHCR
+        run: |
+          SHA="${{ steps.resolve.outputs.sha }}"
+          # Only the services built by build-push.yml on clickfuzz pushes.
+          # web/admin/cli are built at release tag time and may be absent here;
+          # skip them if not present (they keep running their previous image).
+          for svc in backend consumer worker forms portal updater tracking realtime; do
+            REF="${{ env.IMAGE_PREFIX }}/${svc}:${SHA}"
+            if docker manifest inspect "$REF" > /dev/null 2>&1; then
+              echo "OK  $REF"
+            else
+              echo "MISSING  $REF"
+              echo "::warning::Image not found: $REF"
+            fi
+          done
+
+      - name: Write deployment summary for reviewer
+        run: |
+          SHA="${{ steps.resolve.outputs.sha }}"
+          {
+            echo "## Deployment to production"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| **SHA** | \`${SHA}\` |"
+            echo "| **New migration files** | ${{ steps.migrations.outputs.count }} |"
+            echo "| **Image prefix** | \`${{ env.IMAGE_PREFIX }}\` |"
+            echo ""
+            echo "### Images to deploy"
+            echo ""
+            echo "| Service | Image |"
+            echo "|---------|-------|"
+            for svc in backend consumer worker forms portal web admin tracking realtime; do
+              echo "| ${svc} | \`${{ env.IMAGE_PREFIX }}/${svc}:${SHA}\` |"
+            done
+            echo ""
+            echo "### Backup / restore procedure"
+            echo ""
+            echo "\`\`\`bash"
+            echo "# On VPS: backup before deploying (run manually if concerned)"
+            echo "ssh clint@\$HOST 'docker exec warmbly-postgres-1 \\"
+            echo "  pg_dump -U warmbly warmbly | gzip > /opt/warmbly/backups/pre-deploy-\$(date +%Y%m%d-%H%M%S).sql.gz'"
+            echo ""
+            echo "# Rollback: redeploy the previous SHA via workflow_dispatch"
+            echo "# Or on VPS directly:"
+            echo "cd /opt/warmbly"
+            echo "PREV_SHA=\$(cat .last-deployed-sha)"
+            echo "WARMBLY_TAG=\$PREV_SHA WARMBLY_IMAGE_PREFIX=ghcr.io/clickfuzz/warmbly \\"
+            echo "  docker compose -p warmbly -f deploy/clickfuzz/docker-compose.yml up -d --no-build"
+            echo "\`\`\`"
+            echo ""
+            echo "### Health-check commands (run after deploy)"
+            echo ""
+            echo "\`\`\`bash"
+            echo "# Backend"
+            echo "curl -fsS http://localhost:8080/health"
+            echo "# Web dashboard"
+            echo "curl -fsS http://localhost:5173/config.js"
+            echo "# Compose status"
+            echo "docker compose -p warmbly ps"
+            echo "\`\`\`"
+            echo ""
+            echo "> **Note on migration rollback safety**: if this release includes"
+            echo "> additive-only migrations the previous image is safe to restore."
+            echo "> Destructive migrations (column drops, renames) make an image-only"
+            echo "> rollback unsafe — restore from the database backup above instead."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── 2. Deploy ────────────────────────────────────────────────────────────────
+  # Pauses here for reviewer approval (configured in the "production" environment).
+  deploy:
+    name: Deploy to production VPS
+    needs: preflight
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: write   # to push the deployed/* tag
+    env:
+      SHA: ${{ needs.preflight.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.DEPLOY_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+          cat >> ~/.ssh/config <<EOF
+          Host warmbly-vps
+            HostName ${{ secrets.DEPLOY_HOST }}
+            User ${{ secrets.DEPLOY_USER }}
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking yes
+          EOF
+
+      - name: Upload deploy script to VPS
+        run: |
+          scp deploy/clickfuzz/deploy.sh warmbly-vps:/opt/warmbly/deploy/clickfuzz/deploy.sh
+          scp deploy/clickfuzz/docker-compose.yml warmbly-vps:/opt/warmbly/deploy/clickfuzz/docker-compose.yml
+
+      - name: Execute deployment
+        run: |
+          ssh warmbly-vps \
+            SHA="$SHA" \
+            IMAGE_PREFIX="${{ env.IMAGE_PREFIX }}" \
+            GHCR_USER="${{ secrets.GHCR_USER }}" \
+            GHCR_PULL_TOKEN="${{ secrets.GHCR_PULL_TOKEN }}" \
+            bash /opt/warmbly/deploy/clickfuzz/deploy.sh
+
+      - name: Tag the deployed commit
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          TAG="deployed/$(date -u +%Y%m%d-%H%M%S)-${SHA:0:12}"
+          git tag "$TAG" "$SHA"
+          git push origin "$TAG"
+          echo "Tagged: $TAG" >> "$GITHUB_STEP_SUMMARY"

@@ -323,3 +323,58 @@ jobs:
         run: |
           ./scripts/check-images-public.sh --prefix "$IMAGE_PREFIX" --tag dev --warn \
             backend consumer worker forms portal updater tracking realtime
+
+  # Collect per-service manifest-list digests and upload them as an artifact
+  # so the deploy workflow can pin each service image by digest rather than by
+  # the mutable :sha tag.  Runs only on the clickfuzz branch after at least one
+  # build job has succeeded; skips services that were not built this run.
+  collect-digests:
+    name: Collect image digests (clickfuzz)
+    needs: [build-go, merge-native]
+    if: >
+      always() &&
+      github.ref == 'refs/heads/clickfuzz' &&
+      (needs.build-go.result == 'success' || needs.merge-native.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Collect digests for built services
+        run: |
+          > manifest.txt
+          for svc in backend consumer worker forms portal updater tracking realtime; do
+            REF="${IMAGE_PREFIX}/${svc}:${{ github.sha }}"
+            DIGEST=$(docker buildx imagetools inspect "$REF" 2>/dev/null \
+              | grep '^Digest:' | awk '{print $2}')
+            if [ -n "$DIGEST" ]; then
+              echo "${svc} ${IMAGE_PREFIX}/${svc}@${DIGEST}" >> manifest.txt
+              echo "OK   ${svc}: ${DIGEST}"
+            else
+              echo "SKIP ${svc}: no image at ${{ github.sha }}"
+            fi
+          done
+          if [ ! -s manifest.txt ]; then
+            echo "ERROR: no images found after build-go/merge-native succeeded"
+            exit 1
+          fi
+          echo "--- manifest.txt ---"
+          cat manifest.txt
+
+      - name: Upload image manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-manifest-${{ github.sha }}
+          path: manifest.txt
+          if-no-files-found: error
+          retention-days: 30

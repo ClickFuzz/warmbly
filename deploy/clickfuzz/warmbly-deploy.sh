@@ -7,15 +7,23 @@
 # Reads a manifest from stdin — one line per service:
 #   service ghcr.io/clickfuzz/warmbly/service@sha256:<64-hex>
 #
+# Image pins are written into docker-compose.override.yml alongside the
+# existing site-specific settings (GeoIP, email, nginx volumes) so that
+# plain `docker compose up -d` from /opt/warmbly always resolves the active
+# pins without any wrapper or extra -f flag.
+#
 # Accepts no arguments and no environment variables from the caller.
 # All configuration is hardcoded or read from files the CI key cannot modify.
+#
+# Dependencies: bash 4+, docker (Compose V2 plugin), curl, gzip/zcat,
+#               python3 with PyYAML (apt install python3-yaml).
 set -euo pipefail
 
 DEPLOY_DIR="/opt/warmbly"
 COMPOSE_FILE="${DEPLOY_DIR}/docker-compose.yml"
 OVERRIDE_FILE="${DEPLOY_DIR}/docker-compose.override.yml"
-PIN_FILE="${DEPLOY_DIR}/deploy/clickfuzz/image-pin.yml"
-PREV_PIN_FILE="${DEPLOY_DIR}/deploy/clickfuzz/image-pin.prev.yml"
+STATIC_OVERRIDE="${DEPLOY_DIR}/docker-compose.override.static.yml"
+PREV_OVERRIDE="${DEPLOY_DIR}/docker-compose.override.prev.yml"
 PROJECT="warmbly"
 BACKUP_DIR="${DEPLOY_DIR}/backups"
 GHCR_CONFIG="/etc/warmbly-deploy/ghcr-token"
@@ -23,7 +31,12 @@ GHCR_CONFIG="/etc/warmbly-deploy/ghcr-token"
 log()  { echo "[warmbly-deploy] $*"; }
 die()  { echo "[warmbly-deploy] ERROR: $*" >&2; exit 1; }
 
-# ── 0. Save stdin to a temp file ─────────────────────────────────────────────
+# ── 0. Dependency check ───────────────────────────────────────────────────────
+command -v python3 >/dev/null || die "python3 not found"
+python3 -c "import yaml" 2>/dev/null \
+    || die "PyYAML not found (run: apt-get install -y python3-yaml)"
+
+# ── 1. Save stdin to a temp file ─────────────────────────────────────────────
 # Stdin is the manifest piped from the CI runner.  Save it now so subsequent
 # commands that also read stdin (psql, docker exec -i) don't consume it.
 TMPDIR_LOCAL=$(mktemp -d)
@@ -31,13 +44,13 @@ trap 'rm -rf "$TMPDIR_LOCAL"' EXIT
 MANIFEST_FILE="${TMPDIR_LOCAL}/manifest.txt"
 cat > "$MANIFEST_FILE"
 
-# ── 1. Parse and validate manifest ───────────────────────────────────────────
+# ── 2. Parse and validate manifest ───────────────────────────────────────────
 log "Parsing image manifest"
 declare -A SERVICE_IMAGES   # service → image@sha256:digest
 
 while IFS=' ' read -r svc img || [[ -n "$svc" ]]; do
     [[ -z "$svc" ]] && continue
-    # Each line must match: word  ghcr.io/<org>/warmbly/<word>@sha256:<64 hex>
+    # Each line must be: word  ghcr.io/<org>/warmbly/<word>@sha256:<64 hex>
     if ! printf '%s %s\n' "$svc" "$img" | \
         grep -qE '^[a-z]+ ghcr\.io/[a-z0-9_-]+/warmbly/[a-z0-9_-]+@sha256:[0-9a-f]{64}$'
     then
@@ -51,41 +64,123 @@ done < "$MANIFEST_FILE"
 SERVICES_TO_UPDATE=("${!SERVICE_IMAGES[@]}")
 log "Services to update: ${SERVICES_TO_UPDATE[*]}"
 
-# ── 2. Authenticate to GHCR ──────────────────────────────────────────────────
+# ── 3. Authenticate to GHCR ──────────────────────────────────────────────────
 [[ -r "$GHCR_CONFIG" ]] || die "GHCR config not found: ${GHCR_CONFIG}"
 GHCR_USER=$(grep -m1 '^GHCR_USER=' "$GHCR_CONFIG" | cut -d= -f2-)
 GHCR_TOKEN=$(grep -m1 '^GHCR_TOKEN=' "$GHCR_CONFIG" | cut -d= -f2-)
 [[ -n "$GHCR_USER" && -n "$GHCR_TOKEN" ]] \
     || die "GHCR_USER or GHCR_TOKEN missing from ${GHCR_CONFIG}"
-
 echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
 log "Authenticated to GHCR as ${GHCR_USER}"
 
-# ── 3. Snapshot running state ────────────────────────────────────────────────
-log "Snapshotting running containers"
-mkdir -p "${DEPLOY_DIR}/deploy/clickfuzz"
-SNAPSHOT_FILE="${DEPLOY_DIR}/deploy/clickfuzz/snapshot-$(date -u +%Y%m%d-%H%M%S).txt"
-docker compose -p "$PROJECT" -f "$COMPOSE_FILE" ps > "$SNAPSHOT_FILE" 2>&1 || true
-log "Snapshot: ${SNAPSHOT_FILE}"
-
-# Keep the previous image-pin.yml for rollback
-if [[ -f "$PIN_FILE" ]]; then
-    cp "$PIN_FILE" "$PREV_PIN_FILE"
-    log "Previous image-pin.yml saved → ${PREV_PIN_FILE}"
+# ── 4. Set up static override backup + Python merge script ──────────────────
+# STATIC_OVERRIDE is the human-managed site-specific portion of the override
+# (GeoIP paths, email settings, nginx volume mounts).  It is never modified by
+# this script.  On first deploy, snapshot the current override.yml before any
+# image pins have been added.
+if [[ ! -f "$STATIC_OVERRIDE" ]]; then
+    log "Creating static override snapshot → ${STATIC_OVERRIDE}"
+    cp "$OVERRIDE_FILE" "$STATIC_OVERRIDE"
 fi
 
-# ── 4. Pre-deploy Postgres backup ────────────────────────────────────────────
+# Python script: merge static site settings + image pins into override.yml.
+# Reads service→image pairs from a text file (one "svc img" per line), merges
+# them into the static YAML, and writes the combined override file.
+# The backend service also gets UPDATER_URL=none and UPDATE_CHECK_ENABLED=false
+# so the update-now button and new-version badge are suppressed after each deploy.
+PYTHON_MERGE="${TMPDIR_LOCAL}/merge-override.py"
+cat > "$PYTHON_MERGE" << 'PYEOF'
+import yaml, sys
+
+static_path, out_path, timestamp, imgs_path = sys.argv[1:]
+
+with open(static_path) as f:
+    config = yaml.safe_load(f) or {}
+config.setdefault('services', {})
+
+with open(imgs_path) as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        svc, img = line.split(' ', 1)
+        config['services'].setdefault(svc, {})
+        config['services'][svc]['image'] = img
+        if svc == 'backend':
+            env = config['services']['backend'].setdefault('environment', {})
+            if isinstance(env, list):
+                # Convert KEY=VALUE list to dict
+                env_dict = {}
+                for item in env:
+                    if isinstance(item, str) and '=' in item:
+                        k, v = item.split('=', 1)
+                        env_dict[k] = v
+                env_dict['UPDATER_URL'] = 'none'
+                env_dict['UPDATE_CHECK_ENABLED'] = 'false'
+                config['services']['backend']['environment'] = env_dict
+            else:
+                env['UPDATER_URL'] = 'none'
+                env['UPDATE_CHECK_ENABLED'] = 'false'
+
+with open(out_path, 'w') as f:
+    f.write('# managed by warmbly-deploy.sh — static site settings + active image pins\n')
+    f.write('# ' + timestamp + '\n')
+    yaml.dump(config, f, default_flow_style=False, allow_unicode=True)
+PYEOF
+
+# ── 5. Capture pre-cutover state ─────────────────────────────────────────────
+# Always create a valid rollback target with exact image digests.
+# On first deploy: inspect running containers for their actual digests.
+# On subsequent deploys: the current override.yml already has pinned digests.
+COMPOSE_BASE=(docker compose -p "$PROJECT" -f "$COMPOSE_FILE" -f "$OVERRIDE_FILE")
+
+log "Effective images BEFORE update:"
+"${COMPOSE_BASE[@]}" config --images 2>/dev/null | sort || log "(unable to list)"
+
+if grep -q '@sha256:' "$OVERRIDE_FILE" 2>/dev/null; then
+    # Re-deploy: existing pins are authoritative
+    cp "$OVERRIDE_FILE" "$PREV_OVERRIDE"
+    log "Previous override saved → ${PREV_OVERRIDE}"
+else
+    # First deploy: capture the actual running container digests for rollback
+    log "First deploy: capturing live container digests as rollback baseline"
+    RUNNING_DIGESTS="${TMPDIR_LOCAL}/running-digests.txt"
+    > "$RUNNING_DIGESTS"
+    for svc in backend consumer worker forms portal updater tracking realtime web admin; do
+        cid=$("${COMPOSE_BASE[@]}" ps -q "$svc" 2>/dev/null | head -1)
+        [[ -z "$cid" ]] && continue
+        digest=$(docker inspect "$cid" \
+            --format '{{index .RepoDigests 0}}' 2>/dev/null | tr -d '[:space:]')
+        [[ -z "$digest" || "$digest" == "<no value>" ]] && {
+            log "  ${svc}: no digest available (locally built or untagged image)"
+            continue
+        }
+        printf '%s %s\n' "$svc" "$digest" >> "$RUNNING_DIGESTS"
+        log "  ${svc}: ${digest}"
+    done
+    if [[ -s "$RUNNING_DIGESTS" ]]; then
+        python3 "$PYTHON_MERGE" \
+            "$STATIC_OVERRIDE" "$PREV_OVERRIDE" \
+            "pre-deploy rollback baseline $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            "$RUNNING_DIGESTS"
+        log "First-deploy rollback manifest written → ${PREV_OVERRIDE}"
+    else
+        cp "$OVERRIDE_FILE" "$PREV_OVERRIDE"
+        log "Warning: no running digests captured; rollback will use static override only"
+    fi
+fi
+
+# ── 6. Pre-deploy Postgres backup ────────────────────────────────────────────
 mkdir -p "$BACKUP_DIR"
 BACKUP_TS=$(date -u +%Y%m%d-%H%M%S)
 BACKUP_FILE="${BACKUP_DIR}/pre-deploy-${BACKUP_TS}.sql.gz"
 log "Backing up Postgres → ${BACKUP_FILE}"
-docker compose -p "$PROJECT" -f "$COMPOSE_FILE" exec -T postgres \
-    pg_dump -U warmbly warmbly | gzip > "$BACKUP_FILE"
+"${COMPOSE_BASE[@]}" exec -T postgres pg_dump -U warmbly warmbly | gzip > "$BACKUP_FILE"
 log "Backup complete: $(du -sh "$BACKUP_FILE" | cut -f1)"
 
-# ── 5. Isolated migration rehearsal ─────────────────────────────────────────
-# Spin up an ephemeral Postgres, restore the backup, run /app/migrate from the
-# new backend image.  No production volumes, no outbound mail workers.
+# ── 7. Isolated migration rehearsal ─────────────────────────────────────────
+# Spin up an ephemeral Postgres, restore the backup, run /app/migrate from
+# the new backend image.  No production volumes, no outbound mail workers.
 # If this step fails the script aborts before touching the live database.
 BACKEND_IMAGE="${SERVICE_IMAGES[backend]:-}"
 
@@ -108,7 +203,6 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
     }
     trap 'cleanup_rehearsal; rm -rf "$TMPDIR_LOCAL"' EXIT
 
-    log "Creating rehearsal network and Postgres container"
     docker network create "$REHEARSAL_NET"
     docker run -d \
         --name "$REHEARSAL_PG" \
@@ -119,7 +213,7 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
         postgres:16-alpine \
         postgres -c max_locks_per_transaction=256
 
-    log "Waiting for rehearsal Postgres to be ready (up to 60 s)"
+    log "Waiting for rehearsal Postgres (up to 60 s)"
     for i in $(seq 1 30); do
         docker exec "$REHEARSAL_PG" pg_isready -U warmbly -d warmbly \
             > /dev/null 2>&1 && break
@@ -141,58 +235,41 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
     log "Migration rehearsal passed"
 
     cleanup_rehearsal
-    # Restore the simpler EXIT trap
     trap 'rm -rf "$TMPDIR_LOCAL"' EXIT
 else
     log "No backend image in manifest — skipping migration rehearsal"
 fi
 
-# ── 6. Pull all images ───────────────────────────────────────────────────────
+# ── 8. Pull new images ───────────────────────────────────────────────────────
 log "Pulling service images"
 for svc in "${!SERVICE_IMAGES[@]}"; do
     docker pull "${SERVICE_IMAGES[$svc]}"
     log "  ${svc}: ${SERVICE_IMAGES[$svc]}"
 done
 
-# ── 7. Write image-pin.yml ───────────────────────────────────────────────────
-# This third Compose file overrides the image: field for each updated service.
-# It is merged after docker-compose.yml and docker-compose.override.yml, so the
-# pinned digest always wins over ${WARMBLY_TAG} in .env.
-#
-# For the backend service we also suppress the stock Warmbly updater:
-#   UPDATER_URL=none         — backend never calls the updater HTTP endpoint;
-#                              the update-now button disappears from the UI
-#   UPDATE_CHECK_ENABLED=false — backend stops polling GitHub for release notes;
-#                              the new-version badge disappears from the UI
-# The updater container keeps running but stays inert (it is demand-driven only;
-# it never self-triggers).
-mkdir -p "$(dirname "$PIN_FILE")"
-{
-    echo "# Auto-generated by warmbly-deploy.sh — do not edit by hand"
-    echo "# $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "services:"
-    for svc in "${!SERVICE_IMAGES[@]}"; do
-        echo "  ${svc}:"
-        echo "    image: ${SERVICE_IMAGES[$svc]}"
-        if [[ "$svc" == "backend" ]]; then
-            echo "    environment:"
-            echo "      UPDATER_URL: none"
-            echo "      UPDATE_CHECK_ENABLED: \"false\""
-        fi
-    done
-} > "$PIN_FILE"
-log "Written image-pin.yml"
+# ── 9. Write new docker-compose.override.yml ─────────────────────────────────
+# Regenerate the auto-loaded override from the static site settings plus the
+# new image pins.  Plain `docker compose up -d` from /opt/warmbly resolves the
+# active pins without extra -f flags or wrapper scripts.
+SVC_IMGS_FILE="${TMPDIR_LOCAL}/svc-imgs.txt"
+for svc in "${!SERVICE_IMAGES[@]}"; do
+    printf '%s %s\n' "$svc" "${SERVICE_IMAGES[$svc]}"
+done > "$SVC_IMGS_FILE"
 
-# ── 8. Update running containers ─────────────────────────────────────────────
+python3 "$PYTHON_MERGE" \
+    "$STATIC_OVERRIDE" "$OVERRIDE_FILE" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$SVC_IMGS_FILE"
+log "Written docker-compose.override.yml with active image pins"
+
+log "Effective images AFTER update:"
+"${COMPOSE_BASE[@]}" config --images 2>/dev/null | sort || log "(unable to list)"
+
+# ── 10. Update running containers ─────────────────────────────────────────────
 log "Applying updated images to running stack"
+"${COMPOSE_BASE[@]}" up -d --no-build --pull never "${SERVICES_TO_UPDATE[@]}"
 
-COMPOSE_CMD=(docker compose -p "$PROJECT" -f "$COMPOSE_FILE")
-[[ -f "$OVERRIDE_FILE" ]] && COMPOSE_CMD+=(-f "$OVERRIDE_FILE")
-COMPOSE_CMD+=(-f "$PIN_FILE")
-
-"${COMPOSE_CMD[@]}" up -d --no-build --pull never "${SERVICES_TO_UPDATE[@]}"
-
-# ── 9. Health checks ─────────────────────────────────────────────────────────
+# ── 11. Health checks ─────────────────────────────────────────────────────────
 log "Waiting 15 s for containers to start"
 sleep 15
 
@@ -202,10 +279,10 @@ declare -A HEALTH_ENDPOINTS=(
     [tracking]="http://localhost:3000/health"
     [forms]="http://localhost:8090/health"
     [realtime]="http://localhost:4000/health"
+    [web]="http://localhost:5173/config.js"
 )
 
 for svc in "${!HEALTH_ENDPOINTS[@]}"; do
-    # Only check services that were actually updated this run
     [[ -n "${SERVICE_IMAGES[$svc]+x}" ]] || continue
     url="${HEALTH_ENDPOINTS[$svc]}"
     if curl -fsS --max-time 10 "$url" > /dev/null 2>&1; then
@@ -221,49 +298,47 @@ if [[ "$HEALTH_OK" = "false" ]]; then
     echo ""
     echo "=== ROLLBACK INSTRUCTIONS ==="
     echo ""
-    if [[ -f "$PREV_PIN_FILE" ]]; then
-        echo "Option 1 — image-only rollback (safe when migrations are additive only):"
-        echo ""
-        echo "  cp ${PREV_PIN_FILE} ${PIN_FILE}"
-        echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} \\"
-        if [[ -f "$OVERRIDE_FILE" ]]; then
-            echo "    -f ${OVERRIDE_FILE} \\"
-        fi
-        echo "    -f ${PIN_FILE} \\"
-        echo "    up -d --no-build --pull never"
-        echo ""
-        echo "Option 2 — also restore the database (required for destructive migrations):"
-        echo ""
-        echo "  zcat ${BACKUP_FILE} \\"
-        echo "    | docker compose -p ${PROJECT} -f ${COMPOSE_FILE} \\"
-        echo "        exec -T postgres psql -U warmbly -d warmbly"
-    else
-        # First deployment: no previous pin file exists.
-        # Remove the new pin file and restart with the original two-file stack;
-        # this brings back the images at ${WARMBLY_TAG} from .env.
-        echo "First deployment — remove the pin file to restore stock images:"
-        echo ""
-        echo "  rm ${PIN_FILE}"
-        echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} \\"
-        if [[ -f "$OVERRIDE_FILE" ]]; then
-            echo "    -f ${OVERRIDE_FILE} \\"
-        fi
-        echo "    up -d"
-        echo ""
-        echo "If migrations may have altered data, also restore the pre-deploy backup:"
-        echo ""
-        echo "  zcat ${BACKUP_FILE} \\"
-        echo "    | docker compose -p ${PROJECT} -f ${COMPOSE_FILE} \\"
-        echo "        exec -T postgres psql -U warmbly -d warmbly"
-    fi
+    echo "Step 1 — stop application services to prevent writes:"
+    echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} stop \\"
+    echo "    backend consumer worker tracking realtime forms portal updater"
+    echo ""
+    echo "Step 2 — restore previous images:"
+    echo "  cp ${PREV_OVERRIDE} ${OVERRIDE_FILE}"
+    echo ""
+    echo "Step 3 — restart with previous images:"
+    echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} -f ${OVERRIDE_FILE} \\"
+    echo "    up -d --no-build --pull never"
+    echo ""
+    echo "Step 4 — if the migration altered data or services fail to start,"
+    echo "         also restore the database (run steps 1–2 first):"
+    echo ""
+    echo "  # Terminate existing connections:"
+    echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} exec -T postgres \\"
+    echo "    psql -U warmbly -d postgres \\"
+    echo "    -c \"SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+    echo "         WHERE datname = 'warmbly' AND pid <> pg_backend_pid();\""
+    echo ""
+    echo "  # Drop and recreate database (clean target — prevents partial-restore errors):"
+    echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} exec -T postgres \\"
+    echo "    psql -U warmbly -d postgres \\"
+    echo "    -c 'DROP DATABASE warmbly;' \\"
+    echo "    -c 'CREATE DATABASE warmbly OWNER warmbly;'"
+    echo ""
+    echo "  # Restore backup:"
+    echo "  zcat ${BACKUP_FILE} \\"
+    echo "    | docker compose -p ${PROJECT} -f ${COMPOSE_FILE} exec -T postgres \\"
+    echo "        psql -U warmbly -d warmbly"
+    echo ""
+    echo "  # Restart services (step 3 above)."
     echo ""
     echo "=== END ROLLBACK ==="
     exit 1
 fi
 
-# ── 10. Record success ───────────────────────────────────────────────────────
+# ── 12. Record success ────────────────────────────────────────────────────────
 log "Deploy complete."
 log "Backup retained at: ${BACKUP_FILE}"
+log "Rollback override at: ${PREV_OVERRIDE}"
 
 # Prune pre-deploy backups older than 14 days
 find "$BACKUP_DIR" -name "pre-deploy-*.sql.gz" -mtime +14 -delete

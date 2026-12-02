@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       service:
-        description: "Service to build (all, backend, consumer, worker, forms, portal, updater, tracking, realtime)"
+        description: "Service to build (all, backend, consumer, worker, forms, portal, updater, tracking, realtime, web)"
         required: false
         default: "all"
 
@@ -29,8 +29,10 @@ jobs:
       # builds on a native runner and the digests are merged into one manifest:
       # Rust and Elixir have no cross-compiler, and the Kafka variants of the Go
       # services link librdkafka through cgo, which needs a native toolchain.
+      # `web` is a list of frontend service names (Node → nginx, cross-compiles).
       go: ${{ steps.matrix.outputs.go }}
       native: ${{ steps.matrix.outputs.native }}
+      web: ${{ steps.matrix.outputs.web }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -81,6 +83,8 @@ jobs:
             realtime:
               - 'realtime/**'
               - 'deploy/docker/realtime.Dockerfile'
+            web:
+              - 'web/**'
       - name: Assemble build matrices
         id: matrix
         env:
@@ -94,14 +98,18 @@ jobs:
           UPDATER: ${{ steps.filter.outputs.updater }}
           TRACKING: ${{ steps.filter.outputs.tracking }}
           REALTIME: ${{ steps.filter.outputs.realtime }}
+          WEB: ${{ steps.filter.outputs.web }}
           BUILT_AT: ${{ github.event.head_commit.timestamp }}
         run: |
           go=""
           native=""
+          websvcs=""
           # A service that talks to the event bus gets a second, Kafka-linked
           # image published as :<tag>-kafka. backend, consumer, worker and
           # tracking are the four that do; forms, portal and updater never touch it, and
           # realtime is fed by the others rather than reading the bus itself.
+          # web is a frontend build (Node → nginx) and uses a separate job because
+          # its context is ./web/Dockerfile, not deploy/docker/<service>.Dockerfile.
           add() {
             case "$1" in
               backend|consumer|worker)
@@ -118,11 +126,14 @@ jobs:
               realtime)
                 native="$native{\"service\":\"realtime\",\"suffix\":\"\",\"args\":\"\"},"
                 ;;
+              web)
+                websvcs="$websvcs\"$1\","
+                ;;
             esac
           }
           if [ "$EVENT" = "workflow_dispatch" ]; then
             sel="${SELECTED:-all}"
-            for s in backend consumer worker forms portal updater tracking realtime; do
+            for s in backend consumer worker forms portal updater tracking realtime web; do
               if [ "$sel" = "all" ] || [ "$sel" = "$s" ]; then add "$s"; fi
             done
           else
@@ -134,6 +145,7 @@ jobs:
             [ "$UPDATER" = "true" ] && add updater
             [ "$TRACKING" = "true" ] && add tracking
             [ "$REALTIME" = "true" ] && add realtime
+            [ "$WEB" = "true" ] && add web
             true
           fi
           # printf, not echo: the Go Kafka args carry a literal \n separating two
@@ -142,6 +154,7 @@ jobs:
           # the single-line $GITHUB_OUTPUT format.
           printf 'go=[%s]\n' "${go%,}" >> "$GITHUB_OUTPUT"
           printf 'native=[%s]\n' "${native%,}" >> "$GITHUB_OUTPUT"
+          printf 'web=[%s]\n' "${websvcs%,}" >> "$GITHUB_OUTPUT"
 
   # Go services: the Dockerfiles build on $BUILDPLATFORM and cross-compile to
   # each target arch, so one amd64 runner produces both platforms without QEMU.
@@ -180,6 +193,52 @@ jobs:
             VERSION=dev-${{ github.sha }}
             COMMIT=${{ github.sha }}
             BUILT_AT=${{ github.event.head_commit.timestamp }}
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:dev
+          platforms: linux/amd64,linux/arm64
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  # Frontend services: Node build on $BUILDPLATFORM → nginx serve layer compiled
+  # for each target arch.  The JS/CSS/HTML output is arch-independent, so both
+  # target platforms reuse the same pnpm build, and one amd64 runner suffices.
+  # Sentry/PostHog secret mounts are required=false; a fork or self-host build
+  # skips source-map upload without credentials and ships a clean image.
+  build-web:
+    name: Build ${{ matrix.service }}
+    needs: changes
+    if: needs.changes.outputs.web != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.web) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          file: ./${{ matrix.service }}/Dockerfile
+          push: true
+          build-args: |
+            VERSION=dev-${{ github.sha }}
+            COMMIT=${{ github.sha }}
           tags: |
             ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ github.sha }}
             ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:dev
@@ -330,11 +389,13 @@ jobs:
   # build job has succeeded; skips services that were not built this run.
   collect-digests:
     name: Collect image digests (clickfuzz)
-    needs: [build-go, merge-native]
+    needs: [build-go, merge-native, build-web]
     if: >
       always() &&
       github.ref == 'refs/heads/clickfuzz' &&
-      (needs.build-go.result == 'success' || needs.merge-native.result == 'success')
+      (needs.build-go.result == 'success' ||
+       needs.merge-native.result == 'success' ||
+       needs.build-web.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -353,7 +414,7 @@ jobs:
       - name: Collect digests for built services
         run: |
           > manifest.txt
-          for svc in backend consumer worker forms portal updater tracking realtime; do
+          for svc in backend consumer worker forms portal updater tracking realtime web; do
             REF="${IMAGE_PREFIX}/${svc}:${{ github.sha }}"
             DIGEST=$(docker buildx imagetools inspect "$REF" 2>/dev/null \
               | grep '^Digest:' | awk '{print $2}')

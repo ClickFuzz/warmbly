@@ -45,9 +45,11 @@ type ThreadReader interface {
 	GroundingByThread(ctx context.Context, orgID uuid.UUID, threadID string, limit int) ([]models.MessageGrounding, error)
 }
 
-// SkillsSource optionally contributes the org's enabled skills preamble.
+// SkillsSource optionally contributes the org's enabled skills preamble and
+// can resolve the campaign-scoped variant when skills_mode is not workspace-only.
 type SkillsSource interface {
 	EnabledPreamble(ctx context.Context, orgID uuid.UUID) string
+	EnabledPreambleForCampaign(ctx context.Context, orgID, campaignID uuid.UUID, mode models.AISkillsMode, campaignSkills []models.CampaignAISkill) string
 }
 
 // ContactReader optionally grounds the draft in the counterpart contact's CRM
@@ -79,23 +81,24 @@ type DraftGate interface {
 }
 
 type service struct {
-	provider  generation.Provider
-	credits   credits.CreditService
-	feature   feature.FeatureGateService
-	orgs      OrgReader
-	threads   ThreadReader
-	skills    SkillsSource
-	contacts  ContactReader
-	draftRepo repository.AIDraftRepository
-	publisher DraftPublisher
-	gate      DraftGate
+	provider       generation.Provider
+	credits        credits.CreditService
+	feature        feature.FeatureGateService
+	orgs           OrgReader
+	threads        ThreadReader
+	skills         SkillsSource
+	contacts       ContactReader
+	draftRepo      repository.AIDraftRepository
+	publisher      DraftPublisher
+	gate           DraftGate
+	campaignSkills repository.CampaignSkillRepository
 }
 
 func (s *service) WireDraftGate(g DraftGate) { s.gate = g }
 
 // NewService builds the inbox agent. A nil provider, credit service, org reader,
 // thread reader, or draft repo disables it (DraftForReply becomes a no-op);
-// skills + publisher are optional.
+// skills, campaignSkills, and publisher are optional.
 func NewService(
 	provider generation.Provider,
 	creditSvc credits.CreditService,
@@ -106,17 +109,19 @@ func NewService(
 	contacts ContactReader,
 	draftRepo repository.AIDraftRepository,
 	publisher DraftPublisher,
+	campaignSkillRepo repository.CampaignSkillRepository,
 ) Service {
 	return &service{
-		provider:  provider,
-		credits:   creditSvc,
-		feature:   featureGate,
-		orgs:      orgs,
-		threads:   threads,
-		skills:    skills,
-		contacts:  contacts,
-		draftRepo: draftRepo,
-		publisher: publisher,
+		provider:       provider,
+		credits:        creditSvc,
+		feature:        featureGate,
+		orgs:           orgs,
+		threads:        threads,
+		skills:         skills,
+		contacts:       contacts,
+		draftRepo:      draftRepo,
+		publisher:      publisher,
+		campaignSkills: campaignSkillRepo,
 	}
 }
 
@@ -204,10 +209,8 @@ func (s *service) draft(ctx context.Context, r models.InboxAgentReply) {
 		VoiceProfile:       org.VoiceProfile,
 	}
 	system := generation.BuildReplyRules(voice)
-	if s.skills != nil {
-		if pre := s.skills.EnabledPreamble(ctx, r.OrganizationID); pre != "" {
-			system += "\n\n" + pre
-		}
+	if pre := s.campaignSkillsPreamble(ctx, r.OrganizationID, r.CampaignID); pre != "" {
+		system += "\n\n" + pre
 	}
 	model := s.provider.ModelForTier(true) // inbox agent is paid-only
 	res, gerr := s.provider.Complete(ctx, generation.CompletionRequest{
@@ -277,6 +280,29 @@ func (s *service) draft(ctx context.Context, r models.InboxAgentReply) {
 	if s.publisher != nil {
 		s.publisher.PublishAIDraftReady(ctx, r.OrganizationID, uuid.Nil, r.ThreadID, draft.ID.String(), emailID)
 	}
+}
+
+// campaignSkillsPreamble resolves the skills preamble for a reply, respecting
+// the campaign's skills_mode. When the campaign ID is nil or the mode lookup
+// fails, it falls back to the workspace preamble so a lookup error never
+// suppresses all instructions. If attribution is ambiguous (zero campaign ID),
+// workspace mode applies so another campaign's instructions are never injected.
+func (s *service) campaignSkillsPreamble(ctx context.Context, orgID, campaignID uuid.UUID) string {
+	if s.skills == nil {
+		return ""
+	}
+	if campaignID == uuid.Nil || s.campaignSkills == nil {
+		return s.skills.EnabledPreamble(ctx, orgID)
+	}
+	mode, err := s.campaignSkills.GetSkillsMode(ctx, campaignID)
+	if err != nil {
+		return s.skills.EnabledPreamble(ctx, orgID)
+	}
+	var cSkills []models.CampaignAISkill
+	if mode != models.AISkillsModeWorkspace {
+		cSkills, _ = s.campaignSkills.List(ctx, campaignID, true)
+	}
+	return s.skills.EnabledPreambleForCampaign(ctx, orgID, campaignID, mode, cSkills)
 }
 
 // threadHistory renders the thread's messages oldest-first for grounding.

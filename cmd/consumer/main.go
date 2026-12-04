@@ -502,6 +502,7 @@ func main() {
 		contactRepo,
 		repository.NewAIDraftRepository(primaryDB.Pool),
 		streamingPublisher,
+		nil, // campaign skill repo: skills is nil so this is unused
 	)
 	advancedService.WireInboxAgent(inboxAgentServiceC)
 	if typeSafeClient != nil {

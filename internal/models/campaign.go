@@ -212,6 +212,10 @@ type Campaign struct {
 
 	LastStatusChangeAt *time.Time `json:"last_status_change_at,omitempty"`
 
+	// SkillsMode controls which AI skills the inbox agent loads for replies in
+	// this campaign. Defaults to workspace_only on create.
+	SkillsMode AISkillsMode `json:"skills_mode"`
+
 	UpdatedAt time.Time `json:"updated_at"`
 	CreatedAt time.Time `json:"created_at"`
 }
@@ -505,6 +509,9 @@ type UpdateCampaign struct {
 	GuardrailReplyRateMin     *float64 `json:"guardrail_reply_rate_min,omitempty"`
 	GuardrailMinSample        *int     `json:"guardrail_min_sample,omitempty"`
 	GuardrailWindowDays       *int     `json:"guardrail_window_days,omitempty"`
+
+	// SkillsMode selects which AI skills the inbox agent uses for this campaign.
+	SkillsMode *AISkillsMode `json:"skills_mode,omitempty"`
 }
 
 // TouchesSchedule reports whether the patch changes anything the campaign's

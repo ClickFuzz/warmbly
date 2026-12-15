@@ -44,7 +44,7 @@
     "posthog-js": "^1.434.0",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
-    "react-router-dom": "^7.18.4",
+    "react-router-dom": "^7.18.7",
     "react-turnstile": "^1.1.5",
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.0",

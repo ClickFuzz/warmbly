@@ -7,6 +7,9 @@ export function isValidCampaignDailyLimit(value: number, savedValue?: number): b
  *  email, another on its domain, or any mailbox rotation picks. */
 export type FollowUpSender = 'same' | 'same_domain' | 'rotate';
 
+/** Which skill set the inbox agent uses when drafting replies for this campaign. */
+export type AISkillsMode = 'workspace_only' | 'workspace_plus_campaign' | 'campaign_only';
+
 /** campaign reads the schedule in the campaign's timezone; recipient in each lead's. */
 export type TimezoneMode = 'campaign' | 'recipient';
 
@@ -128,6 +131,9 @@ export default interface Campaign {
 
     updated_at: Date;
     created_at: Date;
+
+    /** Which skill set the inbox agent uses when drafting replies for this campaign. */
+    skills_mode: AISkillsMode;
 
     // Extra
     analytics: null;

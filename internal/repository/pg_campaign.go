@@ -183,7 +183,8 @@ const CAMPAIGN_SELECT = `id, name, description, status,
 		  utm_tracking, utm_source, utm_medium, utm_campaign,
 		  unsubscribe_mode,
 		  continuous, idle_since, stop_on_meeting,
-		  follow_up_sender, timezone_mode, warmup_graduation, review_leads`
+		  follow_up_sender, timezone_mode, warmup_graduation, review_leads,
+		  skills_mode`
 
 func getCampaign(rows db.Scannable, campaign *models.Campaign, extra ...any) error {
 	var dest []any = []any{
@@ -206,6 +207,7 @@ func getCampaign(rows db.Scannable, campaign *models.Campaign, extra ...any) err
 		&campaign.UnsubscribeMode,
 		&campaign.Continuous, &campaign.IdleSince, &campaign.StopOnMeeting,
 		&campaign.FollowUpSender, &campaign.TimezoneMode, &campaign.WarmupGraduation, &campaign.ReviewLeads,
+		&campaign.SkillsMode,
 	}
 	dest = append(dest, extra...)
 	return rows.Scan(
@@ -233,6 +235,7 @@ const CAMPAIGN_SELECT_FULL = `
 	c.unsubscribe_mode,
 	c.continuous, c.idle_since, c.stop_on_meeting,
 	c.follow_up_sender, c.timezone_mode, c.warmup_graduation, c.review_leads,
+	c.skills_mode,
 	COALESCE(array_agg(cet.tag_id) FILTER (WHERE cet.tag_id IS NOT NULL), '{}') AS email_tag_ids,
 	COALESCE(array_agg(cec.folder_id) FILTER (WHERE cec.folder_id IS NOT NULL), '{}') AS email_folder_ids
 `
@@ -1408,6 +1411,17 @@ func (r *campaignRepository) Update(ctx context.Context, orgID, campaignID strin
 		}
 		setClauses = append(setClauses, fmt.Sprintf("%s = $%d", "guardrail_window_days", argPos))
 		args = append(args, *data.GuardrailWindowDays)
+		argPos++
+	}
+
+	if data.SkillsMode != nil {
+		switch *data.SkillsMode {
+		case models.AISkillsModeWorkspace, models.AISkillsModeWorkspacePlusCampaign, models.AISkillsModeCampaign:
+		default:
+			return nil, errx.New(errx.BadRequest, "invalid skills_mode")
+		}
+		setClauses = append(setClauses, fmt.Sprintf("%s = $%d", "skills_mode", argPos))
+		args = append(args, string(*data.SkillsMode))
 		argPos++
 	}
 

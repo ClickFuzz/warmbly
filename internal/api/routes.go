@@ -1017,6 +1017,13 @@ func Run(
 				// Campaign-scoped tracking-domain verification.
 				campaigns.POST("/:id/tracking-domain/verify", m.RequireOrganization(), m.RequireAccess(models.PermManageCampaigns, models.APIPermWriteCampaigns), h.VerifyCampaignTrackingDomain)
 
+				// Campaign-scoped AI skills (playbooks). Read gated on
+				// view_campaigns; writes need manage_settings.
+				campaigns.GET("/:id/ai/skills", m.RequireOrganization(), m.RequireAccess(models.PermViewCampaigns, models.APIPermReadCampaigns), h.ListCampaignSkills)
+				campaigns.POST("/:id/ai/skills", m.RequireOrganization(), m.RequireAccess(models.PermManageSettings, models.APIPermWriteCampaigns), h.CreateCampaignSkill)
+				campaigns.PATCH("/:id/ai/skills/:skillId", m.RequireOrganization(), m.RequireAccess(models.PermManageSettings, models.APIPermWriteCampaigns), h.UpdateCampaignSkill)
+				campaigns.DELETE("/:id/ai/skills/:skillId", m.RequireOrganization(), m.RequireAccess(models.PermManageSettings, models.APIPermWriteCampaigns), h.DeleteCampaignSkill)
+
 				// Per-lead hold: park ONE contact's flow in THIS campaign
 				// until a date (or until someone lifts it) without
 				// unsubscribing them or removing them from the campaign. Both

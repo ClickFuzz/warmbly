@@ -274,6 +274,7 @@ func main() {
 	var balanceService *balance.Service
 	var storeService *store.Service
 	var aiDraftRepo repository.AIDraftRepository
+	var campaignSkillRepo repository.CampaignSkillRepository
 	var writingGenerator generation.WritingGenerator
 	var aiProvider generation.Provider
 	var aiSearch generation.SearchClient
@@ -1995,10 +1996,12 @@ func main() {
 		// agent wired onto the advanced service so any reply processed here also
 		// drafts. Paid + opt-in checked inside; nil provider leaves it inert.
 		aiDraftRepo = repository.NewAIDraftRepository(primaryDB.Pool)
+		campaignSkillRepo = repository.NewCampaignSkillRepository(primaryDB)
 		inboxAgentService := inboxagent.NewService(
 			aiProvider, creditService, featureGateService,
 			organizationRepository, uniboxRepository, skillsService,
 			contactRepostory, aiDraftRepo, streamingPublisher,
+			campaignSkillRepo,
 		)
 		if typeSafeClient != nil {
 			inboxAgentService.WireDraftGate(inboxtag.NewDraftGate(inboxTagRepository))
@@ -3054,24 +3057,25 @@ func main() {
 		WarmupContentService: warmupContentService,
 
 		// AI writing assistant + credit ledger
-		CreditService:    creditService,
-		BalanceService:   balanceService,
-		StoreService:     storeService,
-		SocialService:    socialServiceForHandler,
-		WritingGenerator: writingGenerator,
-		AIProvider:       aiProvider,
-		TypeSafe:         typeSafeAsker(typeSafeClient),
-		AISearch:         aiSearch,
-		AITools:          aiToolRegistry,
-		AIAgentService:   aiAgentService,
-		SlackService:     slackService,
-		MailPush:         mailPushSettings,
-		MailPushWaker:    mailPushWaker,
-		GmailPush:        mailpush.NewGmailPush(),
-		ResearchService:  researchService,
-		SkillsService:    skillsService,
-		MCPService:       mcpService,
-		AIDraftRepo:      aiDraftRepo,
+		CreditService:     creditService,
+		BalanceService:    balanceService,
+		StoreService:      storeService,
+		SocialService:     socialServiceForHandler,
+		WritingGenerator:  writingGenerator,
+		AIProvider:        aiProvider,
+		TypeSafe:          typeSafeAsker(typeSafeClient),
+		AISearch:          aiSearch,
+		AITools:           aiToolRegistry,
+		AIAgentService:    aiAgentService,
+		SlackService:      slackService,
+		MailPush:          mailPushSettings,
+		MailPushWaker:     mailPushWaker,
+		GmailPush:         mailpush.NewGmailPush(),
+		ResearchService:   researchService,
+		SkillsService:     skillsService,
+		MCPService:        mcpService,
+		AIDraftRepo:       aiDraftRepo,
+		CampaignSkillRepo: campaignSkillRepo,
 
 		// Pre-send email verification
 		EmailVerifyService: emailVerifyService,

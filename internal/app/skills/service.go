@@ -27,6 +27,9 @@ type Service interface {
 	// system prompt (empty when the org has none). The model calls load_skill
 	// to read a skill's full content when relevant.
 	EnabledPreamble(ctx context.Context, orgID uuid.UUID) string
+	// EnabledPreambleForCampaign renders the preamble applying the campaign's
+	// skills_mode: workspace-only, merged, or campaign-only.
+	EnabledPreambleForCampaign(ctx context.Context, orgID, campaignID uuid.UUID, mode models.AISkillsMode, campaignSkills []models.CampaignAISkill) string
 	// GetByName backs the load_skill tool; returns nil when not found or disabled.
 	GetByName(ctx context.Context, orgID uuid.UUID, name string) (*models.AISkill, error)
 }
@@ -131,6 +134,85 @@ func (s *service) EnabledPreamble(ctx context.Context, orgID uuid.UUID) string {
 			desc = "(no description)"
 		}
 		fmt.Fprintf(&b, "\n- %s: %s", sk.Name, desc)
+	}
+	return b.String()
+}
+
+func (s *service) EnabledPreambleForCampaign(ctx context.Context, orgID, _ uuid.UUID, mode models.AISkillsMode, campaignSkills []models.CampaignAISkill) string {
+	switch mode {
+	case models.AISkillsModeCampaign:
+		return renderCampaignPreamble(campaignSkills)
+	case models.AISkillsModeWorkspacePlusCampaign:
+		ws, err := s.repo.List(ctx, orgID, true)
+		if err != nil {
+			ws = nil
+		}
+		return renderMergedPreamble(ws, campaignSkills)
+	default: // workspace_only
+		return s.EnabledPreamble(ctx, orgID)
+	}
+}
+
+// renderCampaignPreamble is the preamble for campaign-only skills.
+func renderCampaignPreamble(skills []models.CampaignAISkill) string {
+	enabled := make([]models.CampaignAISkill, 0, len(skills))
+	for _, sk := range skills {
+		if sk.Enabled {
+			enabled = append(enabled, sk)
+		}
+	}
+	if len(enabled) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("YOUR CAMPAIGN PLAYBOOKS. These are specific instructions for this campaign. Call load_skill(\"<name>\") to read the full playbook when one is relevant:")
+	for _, sk := range enabled {
+		desc := sk.Description
+		if desc == "" {
+			desc = "(no description)"
+		}
+		fmt.Fprintf(&b, "\n- %s: %s", sk.Name, desc)
+	}
+	return b.String()
+}
+
+// renderMergedPreamble merges workspace and campaign skills; campaign skills
+// take precedence over workspace skills with the same name (case-insensitive).
+func renderMergedPreamble(workspace []models.AISkill, campaign []models.CampaignAISkill) string {
+	// Build a set of overridden names from campaign skills.
+	overridden := make(map[string]bool, len(campaign))
+	for _, sk := range campaign {
+		if sk.Enabled {
+			overridden[strings.ToLower(sk.Name)] = true
+		}
+	}
+	var rows []string
+	for _, sk := range workspace {
+		if sk.Enabled && !overridden[strings.ToLower(sk.Name)] {
+			desc := sk.Description
+			if desc == "" {
+				desc = "(no description)"
+			}
+			rows = append(rows, fmt.Sprintf("- %s: %s", sk.Name, desc))
+		}
+	}
+	for _, sk := range campaign {
+		if sk.Enabled {
+			desc := sk.Description
+			if desc == "" {
+				desc = "(no description)"
+			}
+			rows = append(rows, fmt.Sprintf("- %s: %s [campaign]", sk.Name, desc))
+		}
+	}
+	if len(rows) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("YOUR WORKSPACE + CAMPAIGN PLAYBOOKS. These are how this team wants things done. Campaign playbooks take precedence. Call load_skill(\"<name>\") to read the full playbook when relevant:")
+	for _, r := range rows {
+		b.WriteString("\n")
+		b.WriteString(r)
 	}
 	return b.String()
 }

@@ -30,6 +30,8 @@ import buildError from "@/lib/helper/buildError";
 import useCampaignSenders from "@/lib/api/hooks/app/campaigns/useCampaignSenders";
 import useReplaceCampaignSenders from "@/lib/api/hooks/app/campaigns/useReplaceCampaignSenders";
 import { SocialAccountsSection } from "@/components/app/campaigns/preferences/CampaignSocialAccounts";
+import { CampaignAISkillsSection } from "@/components/app/campaigns/preferences/CampaignAISkills";
+import type { AISkillsMode } from "@/lib/api/models/app/campaigns/Campaign";
 import { useCampaignSocialAccounts, useSocialStatus, usePutCampaignSocialAccounts } from "@/lib/api/hooks/app/social/useSocial";
 import { useQuery } from "@tanstack/react-query";
 import getSequences from "@/lib/api/client/app/campaigns/sequences/getSequences";
@@ -95,6 +97,11 @@ const SECTIONS = [
         description: "Copy extra addresses on every email sent by this campaign.",
     },
     { id: "order", label: "Contact order", description: "The order contacts are sent in." },
+    {
+        id: "ai-skills",
+        label: "AI Skills",
+        description: "Which playbooks the inbox agent follows when drafting replies to this campaign's recipients.",
+    },
     { id: "danger", label: "Delete campaign", description: "" },
 ] as const;
 
@@ -311,6 +318,9 @@ export default function CampaignPreferences() {
             ...(newData.cc !== campaign.cc && { cc: newData.cc }),
             ...(newData.bcc !== campaign.bcc && { bcc: newData.bcc }),
 
+            // AI skills mode
+            ...(newData.skills_mode !== campaign.skills_mode && { skills_mode: newData.skills_mode }),
+
             // Contact order
             ...(newData.contact_order_by !== campaign.contact_order_by && {
                 contact_order_by: newData.contact_order_by,
@@ -440,6 +450,16 @@ export default function CampaignPreferences() {
                 return <CcBccSection newCampaign={newData} setNewCampaign={setNewData} />;
             case "order":
                 return <CampaignContactOrder campaign={campaign} newCampaign={newData} setNewCampaign={setNewData} />;
+            case "ai-skills":
+                return (
+                    <CampaignAISkillsSection
+                        campaignId={campaign.id}
+                        mode={newData.skills_mode ?? "workspace_only"}
+                        onModeChange={(m: AISkillsMode) =>
+                            setNewData({ ...newData, skills_mode: m })
+                        }
+                    />
+                );
             case "danger":
                 return <CampaignDangerZone campaign={campaign} />;
         }

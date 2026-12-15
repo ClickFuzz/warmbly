@@ -332,6 +332,10 @@ type Handler struct {
 	// read + resolve it. Nil disables the review endpoints.
 	AIDraftRepo repository.AIDraftRepository
 
+	// CampaignSkillRepo stores per-campaign AI skills (playbooks). Nil disables
+	// the campaign skill CRUD endpoints.
+	CampaignSkillRepo repository.CampaignSkillRepository
+
 	// Seed inbox-placement testing.
 	PlacementRepo    repository.PlacementRepository
 	PlacementService placement.Service

@@ -274,6 +274,7 @@ func main() {
 	var balanceService *balance.Service
 	var storeService *store.Service
 	var aiDraftRepo repository.AIDraftRepository
+	var campaignSkillRepo repository.CampaignSkillRepository
 	var writingGenerator generation.WritingGenerator
 	var aiProvider generation.Provider
 	var aiSearch generation.SearchClient
@@ -1995,11 +1996,12 @@ func main() {
 		// agent wired onto the advanced service so any reply processed here also
 		// drafts. Paid + opt-in checked inside; nil provider leaves it inert.
 		aiDraftRepo = repository.NewAIDraftRepository(primaryDB.Pool)
+		campaignSkillRepo = repository.NewCampaignSkillRepository(primaryDB)
 		inboxAgentService := inboxagent.NewService(
 			aiProvider, creditService, featureGateService,
 			organizationRepository, uniboxRepository, skillsService,
 			contactRepostory, aiDraftRepo, streamingPublisher,
-			repository.NewCampaignSkillRepository(primaryDB.Pool),
+			campaignSkillRepo,
 		)
 		if typeSafeClient != nil {
 			inboxAgentService.WireDraftGate(inboxtag.NewDraftGate(inboxTagRepository))
@@ -3073,7 +3075,7 @@ func main() {
 		SkillsService:     skillsService,
 		MCPService:        mcpService,
 		AIDraftRepo:       aiDraftRepo,
-		CampaignSkillRepo: repository.NewCampaignSkillRepository(primaryDB.Pool),
+		CampaignSkillRepo: campaignSkillRepo,
 
 		// Pre-send email verification
 		EmailVerifyService: emailVerifyService,

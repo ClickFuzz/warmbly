@@ -7,8 +7,9 @@ CREATE TABLE IF NOT EXISTS campaign_ai_skills (
     content     TEXT        NOT NULL DEFAULT '',
     enabled     BOOLEAN     NOT NULL DEFAULT TRUE,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (campaign_id, lower(name))
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS campaign_ai_skills_unique_name ON campaign_ai_skills (campaign_id, lower(name));
 
 CREATE INDEX IF NOT EXISTS campaign_ai_skills_campaign_id ON campaign_ai_skills (campaign_id);

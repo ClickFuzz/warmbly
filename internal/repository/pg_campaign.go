@@ -1554,6 +1554,7 @@ func (r *campaignRepository) GetByID(ctx context.Context, campaignID uuid.UUID) 
 		&campaign.UnsubscribeMode,
 		&campaign.Continuous, &campaign.IdleSince, &campaign.StopOnMeeting,
 		&campaign.FollowUpSender, &campaign.TimezoneMode, &campaign.WarmupGraduation, &campaign.ReviewLeads,
+		&campaign.SkillsMode,
 		&campaign.EmailTags, &campaign.Folders,
 	)
 	if err != nil {

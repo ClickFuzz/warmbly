@@ -259,11 +259,16 @@ export function ReplyComposer({ threadId, replyTo, mode, seed, onClose }: ReplyC
     // the draft bar (Keep / Adjust / Retry / Discard); the human sends.
     const draftReplyMut = useDraftReply();
     const bodyRef = React.useRef<HTMLTextAreaElement>(null);
+    // Tracks the contact's active campaign so the draft can apply campaign-level
+    // skills. Updated after followUps loads (declared below); read via ref to
+    // avoid a dependency cycle with useAIDraft.
+    const draftCampaignIdRef = React.useRef<string | undefined>(undefined);
     const generateDraft = React.useCallback(
         (instruction?: string) =>
             draftReplyMut.mutateAsync({
                 thread_id: threadId,
                 instruction,
+                campaign_id: draftCampaignIdRef.current,
                 idempotency_key: crypto.randomUUID(),
             }),
         [draftReplyMut, threadId],
@@ -336,6 +341,9 @@ export function ReplyComposer({ threadId, replyTo, mode, seed, onClose }: ReplyC
     const [followUpPause, setFollowUpPause] = React.useState<FollowUpPause | null>(null);
     // Unticked rather than ticked, so a campaign that appears later is included.
     const [followUpSkip, setFollowUpSkip] = React.useState<string[]>([]);
+    // Keep the ref in sync so generateDraft (defined above) always sends the
+    // most recent campaign context without needing it in its dep array.
+    draftCampaignIdRef.current = followUps.targets.campaigns[0]?.campaign_id;
     const { pauseAll } = followUps;
     const applyFollowUpPause = async (p: FollowUpPause, t: FollowUpTargets, sendsAt?: Date) => {
         const { paused, failed } = await pauseAll(t, followUpPauseUntil(p, sendsAt));

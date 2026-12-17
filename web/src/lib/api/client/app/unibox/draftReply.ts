@@ -3,6 +3,9 @@ import Request from "../../Request";
 export interface DraftReplyInput {
     thread_id: string;
     instruction?: string;
+    // When set, the draft uses the campaign's skills_mode to select which
+    // playbooks to inject (workspace_only / workspace_plus_campaign / campaign_only).
+    campaign_id?: string;
     // Per-attempt key so a network retry of the SAME draft is never charged
     // twice (the backend keys the charge on it).
     idempotency_key?: string;

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/warmbly/warmbly/internal/api/middleware"
 	"github.com/warmbly/warmbly/internal/app/credits"
@@ -59,6 +60,9 @@ func (h *Handler) DraftCompose(c *gin.Context) {
 		To          string `json:"to"`
 		Subject     string `json:"subject"`
 		Instruction string `json:"instruction"`
+		// CampaignID is optional: when provided the draft uses the campaign's
+		// skills_mode to select which playbooks to inject.
+		CampaignID string `json:"campaign_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		errx.JSON(c, errx.InvalidBody(err))
@@ -98,10 +102,9 @@ func (h *Handler) DraftCompose(c *gin.Context) {
 	}
 
 	system := generation.BuildComposeRules(voice) + composeQuestionRule
-	if h.SkillsService != nil {
-		if pre := h.SkillsService.EnabledPreamble(c.Request.Context(), *orgID); pre != "" {
-			system += "\n\n" + pre
-		}
+	campaignID, _ := uuid.Parse(req.CampaignID)
+	if pre := h.campaignSkillsPreamble(c.Request.Context(), *orgID, campaignID); pre != "" {
+		system += "\n\n" + pre
 	}
 
 	prompt := buildComposePrompt(address, contactCtx, historyBlock, req.Subject, req.Instruction)

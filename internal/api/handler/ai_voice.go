@@ -5,8 +5,32 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/warmbly/warmbly/internal/models"
 	"github.com/warmbly/warmbly/internal/pkg/generation"
 )
+
+// campaignSkillsPreamble resolves the full-content skills preamble for a
+// tool-less Complete() path (reply draft, compose draft), respecting the
+// campaign's skills_mode when a campaign ID is provided. When campaignID is
+// uuid.Nil or CampaignSkillRepo is nil, falls back to workspace skills.
+// Returns "" when SkillsService is nil.
+func (h *Handler) campaignSkillsPreamble(ctx context.Context, orgID, campaignID uuid.UUID) string {
+	if h.SkillsService == nil {
+		return ""
+	}
+	if campaignID == uuid.Nil || h.CampaignSkillRepo == nil {
+		return h.SkillsService.EnabledContentPreamble(ctx, orgID)
+	}
+	mode, err := h.CampaignSkillRepo.GetSkillsMode(ctx, campaignID)
+	if err != nil {
+		return h.SkillsService.EnabledContentPreamble(ctx, orgID)
+	}
+	var cSkills []models.CampaignAISkill
+	if mode != models.AISkillsModeWorkspace {
+		cSkills, _ = h.CampaignSkillRepo.List(ctx, campaignID, true)
+	}
+	return h.SkillsService.EnabledContentPreambleForCampaign(ctx, orgID, campaignID, mode, cSkills)
+}
 
 // orgVoice loads the org's voice profile (product description, ICP notes, house
 // style) and folds in the caller's tone, so every AI writing surface (writing

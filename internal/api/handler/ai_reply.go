@@ -51,8 +51,11 @@ func (h *Handler) DraftReply(c *gin.Context) {
 	}
 
 	var req struct {
-		ThreadID    string `json:"thread_id" binding:"required"`
+		ThreadID   string `json:"thread_id" binding:"required"`
 		Instruction string `json:"instruction"`
+		// CampaignID is optional: when provided the reply draft uses the
+		// campaign's skills_mode to select which playbooks to inject.
+		CampaignID string `json:"campaign_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		errx.JSON(c, errx.InvalidBody(err))
@@ -100,10 +103,9 @@ func (h *Handler) DraftReply(c *gin.Context) {
 	}
 
 	system := generation.BuildReplyRules(voice)
-	if h.SkillsService != nil {
-		if pre := h.SkillsService.EnabledPreamble(c.Request.Context(), *orgID); pre != "" {
-			system += "\n\n" + pre
-		}
+	campaignID, _ := uuid.Parse(req.CampaignID)
+	if pre := h.campaignSkillsPreamble(c.Request.Context(), *orgID, campaignID); pre != "" {
+		system += "\n\n" + pre
 	}
 	prompt := buildReplyPrompt(history, contactCtx, req.Instruction)
 	result, gerr := h.AIProvider.Complete(c.Request.Context(), generation.CompletionRequest{

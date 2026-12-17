@@ -47,9 +47,13 @@ type ThreadReader interface {
 
 // SkillsSource optionally contributes the org's enabled skills preamble and
 // can resolve the campaign-scoped variant when skills_mode is not workspace-only.
+// The Content variants embed full skill text directly for tool-less Complete()
+// paths where load_skill is unavailable.
 type SkillsSource interface {
 	EnabledPreamble(ctx context.Context, orgID uuid.UUID) string
 	EnabledPreambleForCampaign(ctx context.Context, orgID, campaignID uuid.UUID, mode models.AISkillsMode, campaignSkills []models.CampaignAISkill) string
+	EnabledContentPreamble(ctx context.Context, orgID uuid.UUID) string
+	EnabledContentPreambleForCampaign(ctx context.Context, orgID, campaignID uuid.UUID, mode models.AISkillsMode, campaignSkills []models.CampaignAISkill) string
 }
 
 // ContactReader optionally grounds the draft in the counterpart contact's CRM
@@ -282,27 +286,29 @@ func (s *service) draft(ctx context.Context, r models.InboxAgentReply) {
 	}
 }
 
-// campaignSkillsPreamble resolves the skills preamble for a reply, respecting
-// the campaign's skills_mode. When the campaign ID is nil or the mode lookup
-// fails, it falls back to the workspace preamble so a lookup error never
-// suppresses all instructions. If attribution is ambiguous (zero campaign ID),
-// workspace mode applies so another campaign's instructions are never injected.
+// campaignSkillsPreamble resolves the full-content skills preamble for a reply,
+// respecting the campaign's skills_mode. Full content is embedded inline because
+// the inbox agent uses Complete() with no tool access; load_skill is unavailable.
+// When the campaign ID is nil or the mode lookup fails, it falls back to the
+// workspace preamble so a lookup error never suppresses all instructions. If
+// attribution is ambiguous (zero campaign ID), workspace mode applies so another
+// campaign's instructions are never injected.
 func (s *service) campaignSkillsPreamble(ctx context.Context, orgID, campaignID uuid.UUID) string {
 	if s.skills == nil {
 		return ""
 	}
 	if campaignID == uuid.Nil || s.campaignSkills == nil {
-		return s.skills.EnabledPreamble(ctx, orgID)
+		return s.skills.EnabledContentPreamble(ctx, orgID)
 	}
 	mode, err := s.campaignSkills.GetSkillsMode(ctx, campaignID)
 	if err != nil {
-		return s.skills.EnabledPreamble(ctx, orgID)
+		return s.skills.EnabledContentPreamble(ctx, orgID)
 	}
 	var cSkills []models.CampaignAISkill
 	if mode != models.AISkillsModeWorkspace {
 		cSkills, _ = s.campaignSkills.List(ctx, campaignID, true)
 	}
-	return s.skills.EnabledPreambleForCampaign(ctx, orgID, campaignID, mode, cSkills)
+	return s.skills.EnabledContentPreambleForCampaign(ctx, orgID, campaignID, mode, cSkills)
 }
 
 // threadHistory renders the thread's messages oldest-first for grounding.

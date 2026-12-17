@@ -51,7 +51,7 @@ func (h *Handler) DraftReply(c *gin.Context) {
 	}
 
 	var req struct {
-		ThreadID   string `json:"thread_id" binding:"required"`
+		ThreadID    string `json:"thread_id" binding:"required"`
 		Instruction string `json:"instruction"`
 		// CampaignID is optional: when provided the reply draft uses the
 		// campaign's skills_mode to select which playbooks to inject.

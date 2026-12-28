@@ -14,19 +14,20 @@ import (
 )
 
 // bounceReport inspects a freshly synced inbound message and, when it is a
-// permanent delivery-status notification for one of our sends, builds the
-// INBOUND_BOUNCE event so the consumer can suppress the recipient and record the
-// bounce against the campaign. This is where API-sent (Gmail/Graph) mail finally
-// gets bounce tracking: those sends succeed synchronously, so the only bounce
-// signal is the NDR that lands back in the mailbox.
+// delivery-status notification for one of our sends, builds the INBOUND_BOUNCE
+// event so the consumer can hold (and, for permanent failures, suppress) the
+// recipient. This is where API-sent (Gmail/Graph) mail finally gets bounce
+// tracking: those sends succeed synchronously, so the only bounce signal is the
+// NDR that lands back in the mailbox.
 //
 // Runs on the worker because the full DSN body is in hand here (the consumer has
 // no S3 access). It only PARSES — resolution and suppression stay control-plane.
-// Best-effort and permanent-only: a message that doesn't parse to a permanent
-// failure with a resolvable original id is silently ignored, so a transient
-// (4.x.x) bounce never suppresses a valid recipient.
-// The event names the send the NDR is about, so the arrival event can carry it: the
-// report's own body is the only place that id appears and the consumer cannot
+// Both permanent (5.x.x) and transient (4.x.x / Action: delayed) failures are
+// emitted: permanent → suppress the address; transient → indefinite hold only.
+// A message that doesn't parse to any failure with a resolvable original id is
+// silently ignored.
+// The event names the send the NDR is about, so the arrival event can carry it:
+// the report's own body is the only place that id appears and the consumer cannot
 // read a body, but it is what decides whether the report is about a campaign
 // send the customer should see or a warmup send they never made.
 func (w *WMail) bounceReport(msg *models.EmailMessageData) *models.JobEventInboundBounce {
@@ -37,7 +38,7 @@ func (w *WMail) bounceReport(msg *models.EmailMessageData) *models.JobEventInbou
 
 	body := msg.BodyPlain + "\n" + msg.BodyHTML
 	report := dsn.Parse(body).WithFailedRecipients(headerFlagValue(msg.Flags, "X-Failed-Recipients"), msg.Subject, body)
-	if !report.Permanent {
+	if !report.IsBounce {
 		return nil
 	}
 

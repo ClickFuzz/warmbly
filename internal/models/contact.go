@@ -152,6 +152,10 @@ const (
 	// LeadHoldSourceReview is a lead in a review campaign that a member has
 	// not approved yet. Only an approval or turning review off lifts it.
 	LeadHoldSourceReview = "review"
+	// LeadHoldSourceDeliveryFailure is an indefinite hold the system places
+	// when a send to this address bounced or was refused, so no follow-up
+	// leaves before someone reviews and resumes it.
+	LeadHoldSourceDeliveryFailure = "delivery_failure"
 )
 
 // Lead status constants for ContactCampaignProgress.Status.

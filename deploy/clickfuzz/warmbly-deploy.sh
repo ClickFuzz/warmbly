@@ -8,9 +8,9 @@
 #   service ghcr.io/clickfuzz/warmbly/service@sha256:<64-hex>
 #
 # Image pins are written into docker-compose.override.yml alongside the
-# existing site-specific settings (GeoIP, email, nginx volumes) so that
-# plain `docker compose up -d` from /opt/warmbly always resolves the active
-# pins without any wrapper or extra -f flag.
+# existing site-specific settings (networking, GeoIP, email, nginx volumes)
+# so that the /usr/local/bin/warmbly wrapper always resolves the active pins
+# without any extra -f flag beyond the standard two-file stack.
 #
 # Accepts no arguments and no environment variables from the caller.
 # All configuration is hardcoded or read from files the CI key cannot modify.
@@ -73,30 +73,43 @@ GHCR_TOKEN=$(grep -m1 '^GHCR_TOKEN=' "$GHCR_CONFIG" | cut -d= -f2-)
 echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
 log "Authenticated to GHCR as ${GHCR_USER}"
 
-# ── 4. Set up static override backup + Python merge script ──────────────────
-# STATIC_OVERRIDE is the human-managed site-specific portion of the override
-# (GeoIP paths, email settings, nginx volume mounts).  It is never modified by
-# this script.  On first deploy, snapshot the current override.yml before any
-# image pins have been added.
-if [[ ! -f "$STATIC_OVERRIDE" ]]; then
-    log "Creating static override snapshot → ${STATIC_OVERRIDE}"
-    cp "$OVERRIDE_FILE" "$STATIC_OVERRIDE"
-fi
+# ── 4. Set up static override snapshot + Python merge script ─────────────────
+# STATIC_OVERRIDE is the operator-managed site-specific portion of the override
+# (networking aliases, bundled-Caddy profile guard, GeoIP paths, email
+# settings, nginx volume mounts).  It is never modified by this script.
+# It must exist before the first deploy; seed-override.sh creates it.
+[[ -f "$STATIC_OVERRIDE" ]] \
+    || die "Static override not found: ${STATIC_OVERRIDE} — run seed-override.sh first"
 
 # Python script: merge static site settings + image pins into override.yml.
-# Reads service→image pairs from a text file (one "svc img" per line), merges
-# them into the static YAML, and writes the combined override file.
-# The backend service also gets UPDATER_URL=none and UPDATE_CHECK_ENABLED=false
-# so the update-now button and new-version badge are suppressed after each deploy.
+#
+# Algorithm:
+#   1. Load STATIC_OVERRIDE as the base (preserves networking, Caddy guard, etc.)
+#   2. Carry forward any @sha256: pins from the CURRENT override for services
+#      NOT in this manifest (prevents web-only deploys from wiping backend pin).
+#   3. Apply the new image pins from this manifest.
+#   4. For backend: suppress the updater UI so the update-now button is hidden.
 PYTHON_MERGE="${TMPDIR_LOCAL}/merge-override.py"
 cat > "$PYTHON_MERGE" << 'PYEOF'
-import yaml, sys
+import yaml, sys, os
 
 static_path, out_path, timestamp, imgs_path = sys.argv[1:]
 
 with open(static_path) as f:
     config = yaml.safe_load(f) or {}
 config.setdefault('services', {})
+
+# Carry forward any existing pinned-digest images from the current override so
+# that a partial deploy (e.g. web-only) does not wipe pins set by a previous
+# partial deploy (e.g. backend-only).  Only digest-pinned images are carried
+# over; floating tags from the static override are intentionally left alone.
+if os.path.exists(out_path):
+    with open(out_path) as f:
+        prev = yaml.safe_load(f) or {}
+    for svc, svc_cfg in (prev.get('services') or {}).items():
+        if isinstance(svc_cfg, dict) and '@sha256:' in svc_cfg.get('image', ''):
+            config['services'].setdefault(svc, {})
+            config['services'][svc]['image'] = svc_cfg['image']
 
 with open(imgs_path) as f:
     for line in f:
@@ -130,27 +143,28 @@ PYEOF
 
 # ── 5. Capture pre-cutover state ─────────────────────────────────────────────
 # Always create a valid rollback target with exact image digests.
-# On first deploy: inspect running containers for their actual digests.
 # On subsequent deploys: the current override.yml already has pinned digests.
+# On first CI deploy after seed-override.sh: inspect running containers.
 COMPOSE_BASE=(docker compose -p "$PROJECT" -f "$COMPOSE_FILE" -f "$OVERRIDE_FILE")
 
 log "Effective images BEFORE update:"
 "${COMPOSE_BASE[@]}" config --images 2>/dev/null | sort || log "(unable to list)"
 
 if grep -q '@sha256:' "$OVERRIDE_FILE" 2>/dev/null; then
-    # Re-deploy: existing pins are authoritative
+    # Re-deploy: existing pins are authoritative rollback target
     cp "$OVERRIDE_FILE" "$PREV_OVERRIDE"
     log "Previous override saved → ${PREV_OVERRIDE}"
 else
-    # First deploy: capture the actual running container digests for rollback
-    log "First deploy: capturing live container digests as rollback baseline"
+    # First CI deploy after seed-override.sh (or manual pin setup):
+    # capture actual running container digests as the rollback baseline.
+    log "No digest pins found in override — capturing live container digests as rollback baseline"
     RUNNING_DIGESTS="${TMPDIR_LOCAL}/running-digests.txt"
     > "$RUNNING_DIGESTS"
     for svc in backend consumer worker forms portal updater tracking realtime web admin; do
-        cid=$("${COMPOSE_BASE[@]}" ps -q "$svc" 2>/dev/null | head -1)
+        cid=$("${COMPOSE_BASE[@]}" ps -q "$svc" 2>/dev/null | head -1) || true
         [[ -z "$cid" ]] && continue
         digest=$(docker inspect "$cid" \
-            --format '{{index .RepoDigests 0}}' 2>/dev/null | tr -d '[:space:]')
+            --format '{{index .RepoDigests 0}}' 2>/dev/null | tr -d '[:space:]') || true
         [[ -z "$digest" || "$digest" == "<no value>" ]] && {
             log "  ${svc}: no digest available (locally built or untagged image)"
             continue
@@ -179,9 +193,17 @@ log "Backing up Postgres → ${BACKUP_FILE}"
 log "Backup complete: $(du -sh "$BACKUP_FILE" | cut -f1)"
 
 # ── 7. Isolated migration rehearsal ─────────────────────────────────────────
-# Spin up an ephemeral Postgres, restore the backup, run /app/migrate from
-# the new backend image.  No production volumes, no outbound mail workers.
+# Spin up an ephemeral Postgres, Redis, and NATS, restore the production backup,
+# then run /app/migrate from the new backend image.  The backend binary validates
+# every config value at startup — including Redis and NATS connectivity — even
+# when invoked as /app/migrate; that is why all three sidecars are required.
 # If this step fails the script aborts before touching the live database.
+#
+# Security: only structural config from .env is passed into the rehearsal
+# container.  External service credentials (email, OAuth, payment, cloud storage)
+# are excluded by denylist.  MAIL_TRANSPORT is forced to 'log'.  Connection URLs
+# are overridden to point exclusively at the ephemeral rehearsal sidecars so the
+# container cannot reach production databases, queues, or external services.
 BACKEND_IMAGE="${SERVICE_IMAGES[backend]:-}"
 
 if [[ -n "$BACKEND_IMAGE" ]]; then
@@ -190,6 +212,9 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
 
     REHEARSAL_NET="warmbly-rehearsal-$$"
     REHEARSAL_PG="warmbly-rehearsal-pg-$$"
+    REHEARSAL_REDIS="warmbly-rehearsal-redis-$$"
+    REHEARSAL_NATS="warmbly-rehearsal-nats-$$"
+    REHEARSAL_MIGRATE="warmbly-rehearsal-migrate-$$"
 
     # Read POSTGRES_PASSWORD from .env (strip optional surrounding quotes)
     POSTGRES_PASSWORD=$(grep -m1 '^POSTGRES_PASSWORD=' "${DEPLOY_DIR}/.env" \
@@ -198,12 +223,16 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
         || die "POSTGRES_PASSWORD not found in ${DEPLOY_DIR}/.env"
 
     cleanup_rehearsal() {
-        docker rm -f "$REHEARSAL_PG" 2>/dev/null || true
+        docker rm -f \
+            "$REHEARSAL_PG" "$REHEARSAL_REDIS" "$REHEARSAL_NATS" "$REHEARSAL_MIGRATE" \
+            2>/dev/null || true
         docker network rm "$REHEARSAL_NET" 2>/dev/null || true
     }
     trap 'cleanup_rehearsal; rm -rf "$TMPDIR_LOCAL"' EXIT
 
-    docker network create "$REHEARSAL_NET"
+    # --internal: no outbound internet access from any rehearsal container.
+    # Containers can only reach each other within this network.
+    docker network create --internal "$REHEARSAL_NET"
     docker run -d \
         --name "$REHEARSAL_PG" \
         --network "$REHEARSAL_NET" \
@@ -212,6 +241,14 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
         -e POSTGRES_DB=warmbly \
         postgres:16-alpine \
         postgres -c max_locks_per_transaction=256
+    docker run -d \
+        --name "$REHEARSAL_REDIS" \
+        --network "$REHEARSAL_NET" \
+        redis:7-alpine
+    docker run -d \
+        --name "$REHEARSAL_NATS" \
+        --network "$REHEARSAL_NET" \
+        nats:2.10-alpine -js
 
     log "Waiting for rehearsal Postgres (up to 60 s)"
     for i in $(seq 1 30); do
@@ -226,13 +263,90 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
     zcat "$BACKUP_FILE" \
         | docker exec -i "$REHEARSAL_PG" psql -U warmbly -d warmbly -q
 
-    log "Running migrations against rehearsal DB"
+    # Build rehearsal env using an explicit allowlist of required structural
+    # config keys.  Every key not in the allowlist is excluded by default.
+    # External service credentials (email, OAuth, payments, cloud storage,
+    # error tracking) are never passed.
+    # The --internal network prevents outbound internet access regardless,
+    # but the allowlist provides additional defense-in-depth.
+    # Connection URLs (PRIMARY_DB, REDIS, NATS_URL) are always overridden below.
+    REHEARSAL_ENV_ARGS=()
+    if [[ -f "${DEPLOY_DIR}/.env" ]]; then
+        while IFS= read -r _env_line; do
+            [[ -z "$_env_line" || "$_env_line" =~ ^[[:space:]]*# ]] && continue
+            [[ "$_env_line" =~ = ]] || continue
+            _key="${_env_line%%=*}"
+            case "$_key" in
+                # Application identity and runtime settings
+                APP_URL|APP_NAME|APP_ENV|ENVIRONMENT|ENV) ;;
+                PORT|HTTP_PORT|LOG_LEVEL|DEBUG|TIMEOUT) ;;
+                UPDATER_URL|UPDATE_CHECK_ENABLED) ;;
+                # Cryptographic keys required for config validation
+                # (non-external-service; backend rejects startup without these)
+                APP_SECRET|SECRET_KEY|SECRET_KEY_BASE|JWT_SECRET) ;;
+                SESSION_SECRET|WORKSPACE_SECRET|ENCRYPTION_KEY) ;;
+                COOKIE_SECRET|TOKEN_SECRET|INTERNAL_API_KEY) ;;
+                # Filesystem paths
+                GEODB_PATH|GEOIP_PATH|CERT_PATH|KEY_PATH) ;;
+                TLS_CERT|TLS_KEY|CUSTOM_JS_PATH|DATA_DIR) ;;
+                # Email sender identity only (no SMTP/provider credentials)
+                EMAIL_ADDRESS|EMAIL_NAME|FROM_EMAIL) ;;
+                DEFAULT_FROM_EMAIL|DEFAULT_FROM_NAME) ;;
+                # Everything else is excluded
+                *) continue ;;
+            esac
+            REHEARSAL_ENV_ARGS+=(-e "$_env_line")
+        done < "${DEPLOY_DIR}/.env"
+        log "Loaded ${#REHEARSAL_ENV_ARGS[@]} allowlisted structural env vars from .env"
+    else
+        log "Warning: ${DEPLOY_DIR}/.env not found — running migration with minimal env"
+    fi
+
+    # Always override connection URLs and force mail to log-only
     REHEARSAL_DB_URL="postgres://warmbly:${POSTGRES_PASSWORD}@${REHEARSAL_PG}:5432/warmbly?sslmode=disable"
-    docker run --rm \
+    REHEARSAL_ENV_ARGS+=(
+        -e "PRIMARY_DB=${REHEARSAL_DB_URL}"
+        -e "REDIS=redis://${REHEARSAL_REDIS}:6379"
+        -e "NATS_URL=nats://${REHEARSAL_NATS}:4222"
+        -e "MAIL_TRANSPORT=log"
+    )
+
+    log "Running migrations against rehearsal DB"
+    docker run -d \
+        --name "$REHEARSAL_MIGRATE" \
         --network "$REHEARSAL_NET" \
-        -e "PRIMARY_DB=${REHEARSAL_DB_URL}" \
+        "${REHEARSAL_ENV_ARGS[@]}" \
         "$BACKEND_IMAGE" /app/migrate
-    log "Migration rehearsal passed"
+
+    # Poll docker logs for evidence that migrations completed and the backend
+    # started serving.  /app/migrate runs all pending migrations then starts the
+    # full HTTP server — a startup log line is the only reliable success indicator.
+    # Timeout without startup evidence is treated as failure.
+    MIGRATE_OK=false
+    for i in $(seq 1 36); do   # 36 × 5 s = 180 s maximum
+        _running=$(docker inspect "$REHEARSAL_MIGRATE" \
+            --format '{{.State.Running}}' 2>/dev/null) || true
+        _exit_code=$(docker inspect "$REHEARSAL_MIGRATE" \
+            --format '{{.State.ExitCode}}' 2>/dev/null) || true
+        if [[ "$_running" == "false" && "${_exit_code:-1}" -ne 0 ]]; then
+            log "Migration rehearsal container log:"
+            docker logs "$REHEARSAL_MIGRATE" 2>&1 | tail -30 || true
+            die "Migration rehearsal container exited with code ${_exit_code:-?}"
+        fi
+        if docker logs "$REHEARSAL_MIGRATE" 2>&1 | \
+            grep -qiE 'listen|start|serving|:8080'; then
+            MIGRATE_OK=true
+            break
+        fi
+        sleep 5
+    done
+
+    if [[ "$MIGRATE_OK" != "true" ]]; then
+        log "Migration rehearsal container log:"
+        docker logs "$REHEARSAL_MIGRATE" 2>&1 | tail -30 || true
+        die "Migration rehearsal timed out without startup evidence — assumed failure"
+    fi
+    log "Migration rehearsal passed (backend startup confirmed in logs)"
 
     cleanup_rehearsal
     trap 'rm -rf "$TMPDIR_LOCAL"' EXIT
@@ -249,8 +363,8 @@ done
 
 # ── 9. Write new docker-compose.override.yml ─────────────────────────────────
 # Regenerate the auto-loaded override from the static site settings plus the
-# new image pins.  Plain `docker compose up -d` from /opt/warmbly resolves the
-# active pins without extra -f flags or wrapper scripts.
+# new image pins.  The /usr/local/bin/warmbly wrapper's two-file stack resolves
+# the active pins without extra -f flags.
 SVC_IMGS_FILE="${TMPDIR_LOCAL}/svc-imgs.txt"
 for svc in "${!SERVICE_IMAGES[@]}"; do
     printf '%s %s\n' "$svc" "${SERVICE_IMAGES[$svc]}"
@@ -294,40 +408,38 @@ for svc in "${!HEALTH_ENDPOINTS[@]}"; do
 done
 
 if [[ "$HEALTH_OK" = "false" ]]; then
-    log "Health checks failed. Deploy is NOT recorded as successful."
+    log "Health checks failed — deploy is NOT recorded as successful."
     echo ""
     echo "=== ROLLBACK INSTRUCTIONS ==="
     echo ""
     echo "Step 1 — stop application services to prevent writes:"
-    echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} stop \\"
+    echo "  sudo warmbly stop \\"
     echo "    backend consumer worker tracking realtime forms portal updater"
     echo ""
     echo "Step 2 — restore previous images:"
-    echo "  cp ${PREV_OVERRIDE} ${OVERRIDE_FILE}"
+    echo "  sudo cp ${PREV_OVERRIDE} ${OVERRIDE_FILE}"
     echo ""
     echo "Step 3 — restart with previous images:"
-    echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} -f ${OVERRIDE_FILE} \\"
-    echo "    up -d --no-build --pull never"
+    echo "  sudo warmbly up -d --no-build --pull never"
     echo ""
     echo "Step 4 — if the migration altered data or services fail to start,"
     echo "         also restore the database (run steps 1–2 first):"
     echo ""
     echo "  # Terminate existing connections:"
-    echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} exec -T postgres \\"
+    echo "  sudo warmbly exec -T postgres \\"
     echo "    psql -U warmbly -d postgres \\"
     echo "    -c \"SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
     echo "         WHERE datname = 'warmbly' AND pid <> pg_backend_pid();\""
     echo ""
-    echo "  # Drop and recreate database (clean target — prevents partial-restore errors):"
-    echo "  docker compose -p ${PROJECT} -f ${COMPOSE_FILE} exec -T postgres \\"
+    echo "  # Drop and recreate database:"
+    echo "  sudo warmbly exec -T postgres \\"
     echo "    psql -U warmbly -d postgres \\"
     echo "    -c 'DROP DATABASE warmbly;' \\"
     echo "    -c 'CREATE DATABASE warmbly OWNER warmbly;'"
     echo ""
     echo "  # Restore backup:"
     echo "  zcat ${BACKUP_FILE} \\"
-    echo "    | docker compose -p ${PROJECT} -f ${COMPOSE_FILE} exec -T postgres \\"
-    echo "        psql -U warmbly -d warmbly"
+    echo "    | sudo warmbly exec -T postgres psql -U warmbly -d warmbly"
     echo ""
     echo "  # Restart services (step 3 above)."
     echo ""

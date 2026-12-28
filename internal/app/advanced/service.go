@@ -62,9 +62,10 @@ type Service interface {
 
 	IngestDeliverabilityEvent(ctx context.Context, organizationID uuid.UUID, req *models.IngestDeliverabilityEventRequest) *errx.Error
 
-	// RecordInboundBounce resolves a permanent NDR (parsed worker-side) back to
-	// the original campaign send via its Message-ID and records a bounce
-	// deliverability event. Best-effort: unresolvable bounces are a no-op.
+	// RecordInboundBounce resolves an NDR (parsed worker-side, permanent or
+	// transient) back to the original campaign send via its Message-ID. Permanent
+	// failures suppress the address; transient failures apply an indefinite
+	// delivery_failure hold only. Best-effort: unresolvable bounces are a no-op.
 	RecordInboundBounce(ctx context.Context, emailAccountID uuid.UUID, originalMessageID, failedRecipient, reason string) *errx.Error
 	// RecordInboundComplaint resolves an abuse feedback report (RFC 5965) back
 	// to the campaign send it names and records it as a complaint.
@@ -2200,6 +2201,38 @@ func (s *service) IngestDeliverabilityEvent(ctx context.Context, organizationID 
 		}
 	}
 
+	// A confirmed invalid address is suppressed unconditionally regardless of
+	// the AutoSuppressOnBounce workspace setting: the address is dead and must
+	// not receive mail from direct sends or future campaigns either. Only
+	// suppress when AutoSuppressOnBounce is off (shouldSuppress already handled
+	// it when on) to avoid a redundant write.
+	if eventType == models.DeliverabilityEventBounce && namesAddress && !shouldSuppress {
+		if err := s.repo.UpsertSuppressedRecipient(ctx, &models.SuppressedRecipient{
+			OrganizationID: organizationID,
+			Email:          req.RecipientEmail,
+			Reason:         fmt.Sprintf("bounce: %s", req.Reason),
+			Source:         eventType,
+			CampaignID:     req.CampaignID,
+			Metadata:       req.Metadata,
+		}); err != nil {
+			return toErrx(err)
+		}
+	}
+
+	// Place an indefinite delivery_failure hold on the contact in every active
+	// campaign. For address-fine bounces (transient, full mailbox, reputation
+	// block) the routing gate does not exclude the contact, so without this
+	// hold follow-up emails would still go out. For confirmed invalid addresses
+	// the routing already excludes them via the bounced gate, but the hold
+	// makes the pause visible in the UI and consistent across all hold paths.
+	// Best-effort: a hold failure must not abort an otherwise successful event.
+	if eventType == models.DeliverabilityEventBounce && req.ContactID != nil && s.campaignProgressRepo != nil {
+		holdReason := deliveryFailureHoldReason(cause, req.Reason)
+		if _, herr := s.campaignProgressRepo.HoldLeadEverywhere(ctx, *req.ContactID, nil, holdReason, models.LeadHoldSourceDeliveryFailure); herr != nil {
+			log.Warn().Err(herr).Str("contact_id", req.ContactID.String()).Msg("could not apply delivery_failure hold after bounce; follow-ups may still send")
+		}
+	}
+
 	if req.CampaignID != nil && req.ContactID != nil {
 		if err := s.repo.MarkVariantEvent(ctx, *req.CampaignID, *req.ContactID, string(eventType)); err != nil {
 			return toErrx(err)
@@ -3224,3 +3257,25 @@ type AttachmentAware interface {
 
 // main attaches this by type assertion, which fails silently, so pin it here.
 var _ AttachmentAware = (*service)(nil)
+
+// deliveryFailureHoldReason builds the hold reason string for a
+// delivery_failure hold. The cause drives the prefix so the hold UI
+// tells a temporary blip apart from a dead address without reading the
+// raw SMTP reason.
+func deliveryFailureHoldReason(cause, rawReason string) string {
+	prefix := "Email delivery failed"
+	switch cause {
+	case bounceclass.CauseTransient:
+		prefix = "Temporary delivery failure"
+	case bounceclass.CauseMailboxFull:
+		prefix = "Recipient mailbox full"
+	case bounceclass.CauseReputationBlock:
+		prefix = "Provider refused mail from sending domain"
+	case bounceclass.CauseRecipientInvalid:
+		prefix = "Confirmed invalid address"
+	}
+	if r := models.ClampLine(rawReason, 300); r != "" {
+		return prefix + ": " + r
+	}
+	return prefix
+}

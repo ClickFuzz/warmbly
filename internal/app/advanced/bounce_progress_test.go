@@ -3,6 +3,7 @@ package advanced
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/warmbly/warmbly/internal/errx"
@@ -41,11 +42,17 @@ func (r stepTasks) GetCampaignTask(context.Context, uuid.UUID) (*repository.Camp
 type bouncedProgress struct {
 	repository.CampaignProgressRepository
 	bounced int
+	held    int
 }
 
 func (p *bouncedProgress) RecordEmailBounced(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error {
 	p.bounced++
 	return nil
+}
+
+func (p *bouncedProgress) HoldLeadEverywhere(context.Context, uuid.UUID, *time.Time, string, string) ([]uuid.UUID, error) {
+	p.held++
+	return nil, nil
 }
 
 // A kept bounce leaves the lead in its campaign; an address bounce drops it.
@@ -79,6 +86,9 @@ func TestKeptBounceLeavesCampaignProgress(t *testing.T) {
 		}
 		if req.AddressKept != (tc.wantBounced == 0) {
 			t.Fatalf("%q: AddressKept = %v", tc.reason, req.AddressKept)
+		}
+		if progress.held != 1 {
+			t.Fatalf("%q: HoldLeadEverywhere called %d times, want 1", tc.reason, progress.held)
 		}
 	}
 }

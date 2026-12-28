@@ -412,6 +412,34 @@ func (s *tasksService) HandleCampaignTask(task *proto.ProcessTask) (result *errx
 		return nil
 	}
 
+	// Pre-send delivery status check. The routing SQL already excludes contacts
+	// whose bounced_at is set, but a bounce can arrive in the window between
+	// when the scheduler picked this contact and when execution reaches here.
+	// This backstop catches that race: if the contact bounced in any campaign
+	// since they were scheduled, skip this send without spending an attempt and
+	// let the chain continue to the next contact.
+	if !emailless && s.campaignProgressRepo != nil {
+		if bounced, berr := s.campaignProgressRepo.ContactHasBounced(ctx, contact.ID); berr != nil {
+			errs.CaptureException(berr)
+			s.taskRepo.RecordTaskFailure(ctx, taskID, "Could not read the contact's delivery status", berr.Error())
+			s.retryCampaignTickLater(ctx, taskRecord)
+			executionStatus = "failed"
+			return errx.InternalError()
+		} else if bounced {
+			_ = s.taskRepo.UpdateTaskStatusWithLock(ctx, taskID, "skipped_suppressed")
+			if s.campaignLogRepo != nil {
+				_ = s.campaignLogRepo.CreateLog(ctx, &repository.CampaignLogEntry{
+					CampaignID: campaign.ID,
+					EventType:  "suppressed",
+					Message:    fmt.Sprintf("Skipped %s: address previously bounced", contact.Email),
+				})
+			}
+			_ = s.createCampaignTask(ctx, campaign.ID, accountID, nextTime)
+			executionStatus = "completed"
+			return nil
+		}
+	}
+
 	// Pre-send verification gate: drop addresses already known to be invalid
 	// (bad syntax / no MX / 550 RCPT) before a worker sends and earns a hard
 	// bounce. 'invalid' is always dropped; 'risky' is dropped only when the

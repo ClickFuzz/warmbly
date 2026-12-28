@@ -51,10 +51,15 @@ var (
 var senderMarkers = []string{"mailer-daemon", "postmaster@", "mail-daemon"}
 
 // subjectMarkers are the subjects mail servers write on a failure notice.
+// Note: Gmail NDRs ("Message blocked", "Delivery incomplete", etc.) always
+// carry Content-Type: multipart/report and are detected by that path first.
+// These markers are a fallback for non-standard servers that omit the DSN
+// content-type but set a recognisable subject.
 var subjectMarkers = []string{
 	"undeliverable", "undelivered mail", "delivery status notification",
 	"returned mail", "delivery failure", "mail delivery failed", "mail delivery failure",
 	"delivery has failed", "failure notice", "message not delivered", "delivery incomplete",
+	"message blocked",
 	"non remis", "unzustellbar",
 }
 

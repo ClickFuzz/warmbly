@@ -71,6 +71,83 @@ func TestDetect(t *testing.T) {
 	}
 }
 
+// TestGmailNDRSubjects verifies that Gmail's four NDR subject patterns are
+// detected as delivery failures. Gmail always uses multipart/report (the
+// primary signal), so these tests confirm the subject-marker fallback path
+// works for non-standard servers that use the same phrases.
+func TestGmailNDRSubjects(t *testing.T) {
+	for _, subject := range []string{
+		"Message blocked",
+		"Message blocked due to spam policy",
+		"Delivery incomplete",
+		"Delivery incomplete: message expired",
+		"Message not delivered",
+		"Message not delivered to recipient@example.com",
+	} {
+		if !HasBounceSubject(subject) {
+			t.Errorf("HasBounceSubject(%q) = false, want true", subject)
+		}
+	}
+}
+
+// TestMessageBlockedFalsePositives verifies that HasBounceSubject — the signal
+// IsDeliveryFailure uses for reply/inbox-tag classification — does not fire on
+// ordinary subjects that happen to mention blocking.
+//
+// Note: Detect() uses strings.Contains (not HasPrefix) as a deliberate cheap
+// pre-filter; downstream parsing (Parse / Blame) rejects false positives there.
+// The real false-positive gate for classification is HasBounceSubject.
+func TestMessageBlockedFalsePositives(t *testing.T) {
+	for _, subject := range []string{
+		"Re: Message blocked",           // reply prefix prevents the prefix match
+		"Your message blocked the view", // doesn't start with the marker
+		"FWD: message blocked",
+		"[SPAM] message blocked",
+		"About the message blocked by IT", // different prefix
+	} {
+		if HasBounceSubject(subject) {
+			t.Errorf("HasBounceSubject(%q) = true, want false (false positive)", subject)
+		}
+	}
+}
+
+// TestMicrosoft5xx verifies that Microsoft-specific refusal codes are
+// classified correctly, including the ambiguous 5.4.1 Exchange uses for a
+// missing mailbox and the reputation-block variants.
+func TestMicrosoft5xx(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		want       Cause
+	}{
+		{
+			"exchange missing mailbox 5.4.1",
+			"550 5.4.1 Recipient address rejected: Access denied. AS(201806281) [DB5EUR03FT012.eop-EUR03.prod.protection.outlook.com]",
+			CauseRecipientInvalid,
+		},
+		{
+			"outlook ip reputation block",
+			"550 5.7.708 Service unavailable. Access denied, traffic not accepted from this IP.",
+			CauseReputationBlock,
+		},
+		{
+			"outlook banned sender",
+			"550 5.7.511 Access denied, banned sender[192.0.2.1].",
+			CauseReputationBlock,
+		},
+		{
+			"bare 5.4.1 without wording",
+			"5.4.1",
+			CauseUnknown, // ambiguous without wording: do not blame the address
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Blame(tc.text); got != tc.want {
+				t.Fatalf("Blame(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
 // A Google Group that refuses the post answers with prose and an
 // X-Failed-Recipients header, no status part, and is still a failed delivery.
 const groupRejection = `We're writing to let you know that the group you tried to contact (info) may not exist, or you may not have permission to post messages to the group.

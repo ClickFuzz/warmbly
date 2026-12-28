@@ -158,17 +158,15 @@ jobs:
             echo ""
             echo "\`\`\`bash"
             echo "# Option 1 — image-only rollback (safe when migrations are additive):"
-            echo "ssh clint@109.65.0.57"
-            echo "sudo cp /opt/warmbly/deploy/clickfuzz/image-pin.prev.yml \\"
-            echo "        /opt/warmbly/deploy/clickfuzz/image-pin.yml"
-            echo "sudo docker compose -p warmbly \\"
-            echo "  -f /opt/warmbly/docker-compose.yml \\"
-            echo "  -f /opt/warmbly/docker-compose.override.yml \\"
-            echo "  -f /opt/warmbly/deploy/clickfuzz/image-pin.yml \\"
-            echo "  up -d --no-build --pull never"
+            echo "ssh clint@109.65.0.59"
+            echo "sudo warmbly stop backend consumer worker tracking realtime forms portal updater"
+            echo "sudo cp /opt/warmbly/docker-compose.override.prev.yml \\"
+            echo "        /opt/warmbly/docker-compose.override.yml"
+            echo "sudo warmbly up -d --no-build --pull never"
             echo ""
             echo "# Option 2 — also restore the database:"
             echo "# See rollback instructions printed by the deploy script on failure."
+            echo "# Backup is at: /opt/warmbly/backups/pre-deploy-<timestamp>.sql.gz"
             echo "\`\`\`"
             echo ""
             echo "> **Approve below** to SSH to the VPS and execute the deploy script."
@@ -208,11 +206,11 @@ jobs:
           # Do NOT replace this with ssh-keyscan output — that is TOFU and
           # would allow a MITM on first connection.
           printf '%s\n' \
-            "109.65.0.57 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3J2FB59b0UXaB7JAObChl+63oPUxA/0YUl/KQLormQ" \
+            "109.65.0.59 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAXD0wnbBPsFaFXd+EbhjTITMeNz+9kQWIV8fvzH9qBH" \
             > ~/.ssh/known_hosts
           cat >> ~/.ssh/config <<'SSHCONF'
           Host warmbly-vps
-            HostName 109.65.0.57
+            HostName 109.65.0.59
             User clint
             IdentityFile ~/.ssh/deploy_key
             StrictHostKeyChecking yes

@@ -235,6 +235,9 @@ type CampaignProgressRepository interface {
 	DeferStep(ctx context.Context, campaignID, contactID, sequenceID uuid.UUID, at time.Time) error
 	RecordEmailBounced(ctx context.Context, campaignID, contactID, sequenceID uuid.UUID) error
 	RecordEmailComplained(ctx context.Context, campaignID, contactID, sequenceID uuid.UUID) error
+	// ContactHasBounced reports whether the contact has at least one bounced
+	// step across any campaign, used as a pre-send gate in the campaign task.
+	ContactHasBounced(ctx context.Context, contactID uuid.UUID) (bool, error)
 
 	// RecordReplyClassification stores the layered classifier verdict
 	// (class/confidence/source) for the contact's reply on the given step. This
@@ -1079,6 +1082,21 @@ func (r *campaignProgressRepository) RecordEmailBounced(ctx context.Context, cam
 
 	_, err := resultDB(ctx, r.db).Exec(ctx, query, campaignID, contactID, sequenceID)
 	return err
+}
+
+// ContactHasBounced reports whether the contact has at least one step marked
+// bounced across any campaign. Used as a pre-send backstop for the race
+// between scheduling and execution: the routing SQL already excludes bounced
+// contacts, so this only fires when the bounce arrived after the route was
+// picked.
+func (r *campaignProgressRepository) ContactHasBounced(ctx context.Context, contactID uuid.UUID) (bool, error) {
+	var bounced bool
+	err := resultDB(ctx, r.db).QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM campaign_contact_progress
+			WHERE contact_id = $1 AND bounced_at IS NOT NULL
+		)`, contactID).Scan(&bounced)
+	return bounced, err
 }
 
 // RecordEmailComplained records that a contact filed a spam complaint
@@ -2695,7 +2713,8 @@ func crmHoldGuard(alias string) string {
 // automaticHoldSource reports a hold the system wrote, which a member's own
 // pause always outranks and a longer automatic hold is never cut short by.
 func automaticHoldSource(source string) bool {
-	return source == models.LeadHoldSourceOutOfOffice || source == models.LeadHoldSourceInboxTagging
+	return source == models.LeadHoldSourceOutOfOffice || source == models.LeadHoldSourceInboxTagging ||
+		source == models.LeadHoldSourceDeliveryFailure
 }
 
 // HoldLead parks one lead's flow and returns the hold it wrote.

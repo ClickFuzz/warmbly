@@ -146,6 +146,11 @@ func holdCopy(hold *models.LeadHold) string {
 			return "Paused by " + r + ", until someone resumes it"
 		}
 		return "Paused by a CRM rule, until someone resumes it"
+	case models.LeadHoldSourceDeliveryFailure:
+		if r := strings.TrimSpace(hold.Reason); r != "" {
+			return r + ", until someone resumes it"
+		}
+		return "Email delivery failed for this contact, until someone resumes it"
 	}
 	if r := strings.TrimSpace(hold.Reason); r != "" {
 		what += ": " + r

@@ -122,3 +122,52 @@ func TestBounceSuppressesOnlyWhenTheAddressFailed(t *testing.T) {
 		t.Fatal("a caller-supplied cause survived an unplaced bounce")
 	}
 }
+
+// TestTransientNDRThenPermanentUpgrade verifies the two-key idempotency strategy
+// that lets a transient NDR hold the lead without blocking the later permanent NDR
+// from upgrading it to a full suppression.
+//
+// RecordInboundBounce uses "ndr-delay:<id>" for addressFine reasons (transient,
+// full mailbox, reputation block) and "ndr:<id>" for hard-invalid / unknown
+// reasons. Because the keys differ, an idempotency conflict on the transient event
+// (DO NOTHING in the DB) never swallows the permanent one.
+func TestTransientNDRThenPermanentUpgrade(t *testing.T) {
+	const origID = "camp-upgrade-test-01@domain.com"
+	repo := &suppressionRepo{}
+	s := &service{repo: repo}
+
+	// Transient NDR (454 4.7.1 → CauseTransient → addressFine=true → "ndr-delay:" key).
+	// No suppression — the address is fine, only a hold should be applied.
+	ingestBounceWithKey(t, s, "454 4.7.1 Relay access denied", "ndr-delay:"+origID)
+	if len(repo.events) != 1 {
+		t.Fatalf("transient NDR: want 1 event, got %d", len(repo.events))
+	}
+	if len(repo.suppressed) != 0 {
+		t.Fatalf("transient NDR must not suppress; got %v", repo.suppressed)
+	}
+	if got := repo.events[0].Metadata["bounce_cause"]; got != "transient" {
+		t.Fatalf("bounce_cause = %v, want transient", got)
+	}
+
+	// Permanent NDR with its own "ndr:" key — distinct from the transient key,
+	// so it creates a second event and suppresses the address. If both used the
+	// same key, the second would hit the unique constraint (DO NOTHING) and the
+	// address would never be suppressed.
+	ingestBounceWithKey(t, s, "550 5.1.1 User unknown", "ndr:"+origID)
+	if len(repo.events) != 2 {
+		t.Fatalf("permanent NDR: want 2 total events, got %d", len(repo.events))
+	}
+	if len(repo.suppressed) != 1 {
+		t.Fatalf("permanent NDR must suppress; got %d suppressions", len(repo.suppressed))
+	}
+}
+
+func ingestBounceWithKey(t *testing.T, s *service, reason, key string) {
+	t.Helper()
+	req := &models.IngestDeliverabilityEventRequest{
+		EventType: models.DeliverabilityEventBounce, RecipientEmail: recipient, Reason: reason, IdempotencyKey: key,
+	}
+	if xerr := s.IngestDeliverabilityEvent(context.Background(), uuid.New(), req); xerr != nil {
+		t.Fatal(xerr)
+	}
+}

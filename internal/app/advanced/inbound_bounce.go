@@ -7,14 +7,20 @@ import (
 	"github.com/google/uuid"
 	"github.com/warmbly/warmbly/internal/errx"
 	"github.com/warmbly/warmbly/internal/models"
+	"github.com/warmbly/warmbly/internal/pkg/dsn"
 	"github.com/warmbly/warmbly/internal/pkg/mailhdr"
 )
 
-// RecordInboundBounce turns a permanent NDR the worker parsed into a bounce
-// deliverability event. The worker only emits permanent (5.x.x) bounces with an
-// original Message-ID, so this resolves that id to the campaign send and routes
-// it through IngestDeliverabilityEvent (suppression + campaign progress +
-// breaker), keyed idempotently so re-delivered NDRs don't double-count.
+// RecordInboundBounce turns an NDR the worker parsed into a bounce deliverability
+// event. The worker emits both permanent (5.x.x) and transient (4.x.x / delayed)
+// failures with a resolvable original Message-ID. This resolves that id to the
+// campaign send and routes it through IngestDeliverabilityEvent:
+//   - permanent failure → suppress the address + mark bounced_at
+//   - transient failure → indefinite delivery_failure hold only (address intact)
+//
+// Keyed idempotently so re-delivered NDRs don't double-count. Transient and
+// permanent events for the same send get distinct keys so a later permanent NDR
+// can upgrade a transient hold to full suppression.
 func (s *service) RecordInboundBounce(ctx context.Context, emailAccountID uuid.UUID, originalMessageID, failedRecipient, reason string) *errx.Error {
 	originalMessageID = strings.Trim(strings.TrimSpace(originalMessageID), "<>")
 	if originalMessageID == "" {
@@ -61,6 +67,13 @@ func (s *service) RecordInboundBounce(ctx context.Context, emailAccountID uuid.U
 		return nil
 	}
 
+	// Transient NDRs (4.x.x / delayed) and permanent NDRs for the same send get
+	// distinct idempotency keys so a later permanent notice can upgrade a transient
+	// hold to full suppression without hitting the unique constraint.
+	idempotencyPrefix := "ndr:"
+	if dsn.Blame(reason).AddressIsFine() {
+		idempotencyPrefix = "ndr-delay:"
+	}
 	req := &models.IngestDeliverabilityEventRequest{
 		EventType:      models.DeliverabilityEventBounce,
 		Provider:       "inbound_ndr",
@@ -68,7 +81,7 @@ func (s *service) RecordInboundBounce(ctx context.Context, emailAccountID uuid.U
 		RecipientEmail: failedRecipient,
 		Reason:         reason,
 		// Same NDR re-synced (delta re-runs, reconnects) must not double-count.
-		IdempotencyKey: "ndr:" + originalMessageID,
+		IdempotencyKey: idempotencyPrefix + originalMessageID,
 	}
 
 	ct, cerr := s.taskRepo.GetCampaignTask(ctx, task.ID)

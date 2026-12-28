@@ -99,7 +99,7 @@ func TestGmailNDRSubjects(t *testing.T) {
 // The real false-positive gate for classification is HasBounceSubject.
 func TestMessageBlockedFalsePositives(t *testing.T) {
 	for _, subject := range []string{
-		"Re: Message blocked",          // reply prefix prevents the prefix match
+		"Re: Message blocked",           // reply prefix prevents the prefix match
 		"Your message blocked the view", // doesn't start with the marker
 		"FWD: message blocked",
 		"[SPAM] message blocked",

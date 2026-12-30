@@ -250,10 +250,17 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
         --network "$REHEARSAL_NET" \
         nats:2.10-alpine -js
 
-    log "Waiting for rehearsal Postgres (up to 60 s)"
-    for i in $(seq 1 30); do
+    log "Waiting for rehearsal Postgres (up to 180 s)"
+    for i in $(seq 1 90); do
+        # Fast-fail if the container exited unexpectedly (misconfiguration,
+        # OOM, etc.) rather than waiting out the full timeout.
+        if ! docker inspect --format '{{.State.Running}}' "$REHEARSAL_PG" \
+                2>/dev/null | grep -q true; then
+            docker logs "$REHEARSAL_PG" 2>&1 | tail -20 >&2 || true
+            die "Rehearsal Postgres container exited unexpectedly"
+        fi
         docker exec "$REHEARSAL_PG" pg_isready -U warmbly -d warmbly \
-            > /dev/null 2>&1 && break
+            > /dev/null 2>&1 && break || true
         sleep 2
     done
     docker exec "$REHEARSAL_PG" pg_isready -U warmbly -d warmbly \

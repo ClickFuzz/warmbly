@@ -277,40 +277,72 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
     # The --internal network prevents outbound internet access regardless,
     # but the allowlist provides additional defense-in-depth.
     # Connection URLs (PRIMARY_DB, REDIS, NATS_URL) are always overridden below.
+    #
+    # Source priority: running backend container env (reflects compose + .env
+    # merged) > .env file. Some vars (e.g. GEODB_PATH) are set in the compose
+    # environment: block rather than .env, so the container env is authoritative.
+
+    # allowlist_key returns 0 (pass) or 1 (skip) for a given env key name.
+    _allowlist_key() {
+        case "$1" in
+            # Application identity and runtime settings
+            APP_URL|APP_NAME|APP_ENV|ENVIRONMENT|ENV) return 0 ;;
+            PORT|HTTP_PORT|LOG_LEVEL|DEBUG|TIMEOUT) return 0 ;;
+            UPDATER_URL|UPDATE_CHECK_ENABLED) return 0 ;;
+            # Internal service URLs (non-external; backend validates on startup)
+            WEBSOCKET_URL|REALTIME_URL|INTERNAL_URL|API_URL) return 0 ;;
+            ADMIN_URL|PORTAL_URL|FORMS_URL|TRACKING_URL) return 0 ;;
+            # Cryptographic keys required for config validation
+            APP_SECRET|SECRET_KEY|SECRET_KEY_BASE|JWT_SECRET) return 0 ;;
+            SESSION_SECRET|WORKSPACE_SECRET|ENCRYPTION_KEY) return 0 ;;
+            COOKIE_SECRET|TOKEN_SECRET|INTERNAL_API_KEY) return 0 ;;
+            # Filesystem paths
+            GEODB_PATH|GEOIP_PATH|CERT_PATH|KEY_PATH) return 0 ;;
+            TLS_CERT|TLS_KEY|CUSTOM_JS_PATH|DATA_DIR) return 0 ;;
+            # Email sender identity only (no SMTP/provider credentials)
+            EMAIL_ADDRESS|EMAIL_NAME|FROM_EMAIL) return 0 ;;
+            DEFAULT_FROM_EMAIL|DEFAULT_FROM_NAME) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+
     REHEARSAL_ENV_ARGS=()
+    declare -A _seen_keys=()
+
+    # 1. Pull allowlisted vars from the running production backend container.
+    #    This covers vars set in docker-compose environment: blocks (not .env).
+    _backend_cid=$(docker compose -f "${DEPLOY_DIR}/docker-compose.yml" \
+        -f "${DEPLOY_DIR}/docker-compose.override.yml" \
+        ps -q backend 2>/dev/null | head -1 || true)
+    if [[ -n "$_backend_cid" ]]; then
+        while IFS= read -r _env_line; do
+            [[ "$_env_line" =~ = ]] || continue
+            _key="${_env_line%%=*}"
+            _allowlist_key "$_key" || continue
+            REHEARSAL_ENV_ARGS+=(-e "$_env_line")
+            _seen_keys["$_key"]=1
+        done < <(docker inspect --format \
+            '{{range .Config.Env}}{{println .}}{{end}}' "$_backend_cid" 2>/dev/null || true)
+        log "Loaded ${#REHEARSAL_ENV_ARGS[@]} allowlisted vars from running backend container"
+    else
+        log "Warning: running backend container not found — falling back to .env only"
+    fi
+
+    # 2. Supplement with .env for any allowlisted keys not already seen.
     if [[ -f "${DEPLOY_DIR}/.env" ]]; then
+        _pre=${#REHEARSAL_ENV_ARGS[@]}
         while IFS= read -r _env_line; do
             [[ -z "$_env_line" || "$_env_line" =~ ^[[:space:]]*# ]] && continue
             [[ "$_env_line" =~ = ]] || continue
             _key="${_env_line%%=*}"
-            case "$_key" in
-                # Application identity and runtime settings
-                APP_URL|APP_NAME|APP_ENV|ENVIRONMENT|ENV) ;;
-                PORT|HTTP_PORT|LOG_LEVEL|DEBUG|TIMEOUT) ;;
-                UPDATER_URL|UPDATE_CHECK_ENABLED) ;;
-                # Internal service URLs (non-external; backend validates these on startup)
-                WEBSOCKET_URL|REALTIME_URL|INTERNAL_URL|API_URL) ;;
-                ADMIN_URL|PORTAL_URL|FORMS_URL|TRACKING_URL) ;;
-                # Cryptographic keys required for config validation
-                # (non-external-service; backend rejects startup without these)
-                APP_SECRET|SECRET_KEY|SECRET_KEY_BASE|JWT_SECRET) ;;
-                SESSION_SECRET|WORKSPACE_SECRET|ENCRYPTION_KEY) ;;
-                COOKIE_SECRET|TOKEN_SECRET|INTERNAL_API_KEY) ;;
-                # Filesystem paths
-                GEODB_PATH|GEOIP_PATH|CERT_PATH|KEY_PATH) ;;
-                TLS_CERT|TLS_KEY|CUSTOM_JS_PATH|DATA_DIR) ;;
-                # Email sender identity only (no SMTP/provider credentials)
-                EMAIL_ADDRESS|EMAIL_NAME|FROM_EMAIL) ;;
-                DEFAULT_FROM_EMAIL|DEFAULT_FROM_NAME) ;;
-                # Everything else is excluded
-                *) continue ;;
-            esac
+            [[ -n "${_seen_keys[$_key]+x}" ]] && continue
+            _allowlist_key "$_key" || continue
             REHEARSAL_ENV_ARGS+=(-e "$_env_line")
+            _seen_keys["$_key"]=1
         done < "${DEPLOY_DIR}/.env"
-        log "Loaded ${#REHEARSAL_ENV_ARGS[@]} allowlisted structural env vars from .env"
-    else
-        log "Warning: ${DEPLOY_DIR}/.env not found — running migration with minimal env"
+        log "Supplemented with $(( ${#REHEARSAL_ENV_ARGS[@]} - _pre )) vars from .env"
     fi
+    log "Total allowlisted structural env vars for rehearsal: ${#REHEARSAL_ENV_ARGS[@]}"
 
     # Always override connection URLs and force mail to log-only
     REHEARSAL_DB_URL="postgres://warmbly:${POSTGRES_PASSWORD}@${REHEARSAL_PG}:5432/warmbly?sslmode=disable"

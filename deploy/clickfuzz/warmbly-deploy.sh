@@ -282,29 +282,42 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
     # merged) > .env file. Some vars (e.g. GEODB_PATH) are set in the compose
     # environment: block rather than .env, so the container env is authoritative.
 
-    # allowlist_key returns 0 (pass) or 1 (skip) for a given env key name.
-    _allowlist_key() {
+    # _deny_key returns 0 (deny/skip) for known external-service credentials
+    # that must never be passed into the isolated rehearsal container.
+    # Everything not explicitly denied is passed through; the --internal
+    # Docker network ensures the container cannot reach external services even
+    # if a credential slips through.  Connection URLs (PRIMARY_DB, REDIS,
+    # NATS_URL) are always overridden below regardless.
+    _deny_key() {
         case "$1" in
-            # Application identity and runtime settings
-            APP_URL|APP_NAME|APP_ENV|ENVIRONMENT|ENV) return 0 ;;
-            PORT|HTTP_PORT|LOG_LEVEL|DEBUG|TIMEOUT) return 0 ;;
-            UPDATER_URL|UPDATE_CHECK_ENABLED) return 0 ;;
-            # Internal service URLs (non-external; backend validates on startup)
-            WEBSOCKET_URL|REALTIME_URL|INTERNAL_URL|API_URL) return 0 ;;
-            ADMIN_URL|PORTAL_URL|FORMS_URL|TRACKING_URL) return 0 ;;
-            # Cryptographic keys required for config validation
-            APP_SECRET|SECRET_KEY|SECRET_KEY_BASE|JWT_SECRET) return 0 ;;
-            SESSION_SECRET|WORKSPACE_SECRET|ENCRYPTION_KEY) return 0 ;;
-            COOKIE_SECRET|TOKEN_SECRET|INTERNAL_API_KEY) return 0 ;;
-            # Filesystem paths
-            GEODB_PATH|GEOIP_PATH|CERT_PATH|KEY_PATH) return 0 ;;
-            TLS_CERT|TLS_KEY|CUSTOM_JS_PATH|DATA_DIR) return 0 ;;
-            # Email sender identity only (no SMTP/provider credentials)
-            EMAIL_ADDRESS|EMAIL_NAME|FROM_EMAIL) return 0 ;;
-            DEFAULT_FROM_EMAIL|DEFAULT_FROM_NAME) return 0 ;;
+            # Cloud provider credentials
+            AWS_ACCESS_KEY*|AWS_SECRET*|AWS_SESSION*|AWS_SECURITY*) return 0 ;;
+            GCP_*|GOOGLE_APPLICATION*|GOOGLE_CLIENT*|GOOGLE_API*) return 0 ;;
+            AZURE_*|ARM_*) return 0 ;;
+            # Payment processors
+            STRIPE_*|BRAINTREE_*|PAYPAL_*|SQUARE_*) return 0 ;;
+            # Email delivery providers
+            SENDGRID_*|MAILGUN_*|POSTMARK_*|SPARKPOST_*|MANDRILL_*) return 0 ;;
+            SMTP_PASSWORD|SMTP_PASS|EMAIL_PASSWORD|MAIL_PASSWORD) return 0 ;;
+            # Monitoring / analytics / error tracking
+            SENTRY_DSN|POSTHOG_*|DATADOG_*|NEW_RELIC_*|ROLLBAR_*) return 0 ;;
+            # OAuth / social providers
+            GITHUB_TOKEN|GITHUB_CLIENT*|GITHUB_SECRET) return 0 ;;
+            FACEBOOK_*|TWITTER_*|LINKEDIN_*|SLACK_*) return 0 ;;
+            # SMS / telephony
+            TWILIO_*|VONAGE_*|NEXMO_*) return 0 ;;
+            # Storage
+            S3_SECRET*|S3_ACCESS*|CLOUDINARY_*|IMGIX_*) return 0 ;;
+            # Database / cache / broker connection strings (always overridden)
+            PRIMARY_DB|DATABASE_URL|REDIS|REDIS_URL|NATS_URL) return 0 ;;
+            # Docker / CI internals injected by compose or runner
+            HOSTNAME|HOME|PATH|PWD|TERM|SHLVL|_) return 0 ;;
             *) return 1 ;;
         esac
     }
+
+    # _allowlist_key: inverse of _deny_key (kept for readability at call sites)
+    _allowlist_key() { ! _deny_key "$1"; }
 
     REHEARSAL_ENV_ARGS=()
     declare -A _seen_keys=()

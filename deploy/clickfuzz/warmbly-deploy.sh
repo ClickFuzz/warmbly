@@ -288,6 +288,9 @@ if [[ -n "$BACKEND_IMAGE" ]]; then
                 APP_URL|APP_NAME|APP_ENV|ENVIRONMENT|ENV) ;;
                 PORT|HTTP_PORT|LOG_LEVEL|DEBUG|TIMEOUT) ;;
                 UPDATER_URL|UPDATE_CHECK_ENABLED) ;;
+                # Internal service URLs (non-external; backend validates these on startup)
+                WEBSOCKET_URL|REALTIME_URL|INTERNAL_URL|API_URL) ;;
+                ADMIN_URL|PORTAL_URL|FORMS_URL|TRACKING_URL) ;;
                 # Cryptographic keys required for config validation
                 # (non-external-service; backend rejects startup without these)
                 APP_SECRET|SECRET_KEY|SECRET_KEY_BASE|JWT_SECRET) ;;
